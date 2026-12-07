@@ -1,0 +1,76 @@
+name: Bug report
+description: Something on your Canopy Audio box isn't working right
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. **Never paste passwords, streaming logins or cookies files.**
+  - type: input
+    id: version
+    attributes:
+      label: Canopy Audio version
+      description: Shown at the bottom of every page and on System → Updates.
+      placeholder: e.g. 3.4.1
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Debian 12
+        - Debian 13
+        - Ubuntu 22.04
+        - Ubuntu 24.04
+        - Raspberry Pi OS (Bookworm, 64-bit)
+        - Other (say below)
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware
+      placeholder: e.g. Dell OptiPlex 7010 Micro, Raspberry Pi 4 (4 GB), USB DAC into an amp
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part is affected?
+      multiple: true
+      options:
+        - Install / update
+        - Spotify
+        - Pandora
+        - YouTube Music
+        - Internet radio
+        - Offline library / uploads
+        - AirPlay casting
+        - Bluetooth casting
+        - Failover between sources
+        - Web page / logins
+        - Network settings
+        - Theme / branding
+        - Audio output / volume
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Sources → Spotify
+        2. Click Test
+        3. ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: From System → Logs, or `journalctl -u streamer-engine -u streamer-ui --since "1 hour ago"`. For update problems, `/var/log/canopy-update.log`.
+      render: text
