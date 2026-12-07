@@ -6,4 +6,4 @@ Only add music you have the right to share, and list each file here:
 
   <file name> — <artist> — <title> — <source URL> — <license>
 
-(No songs are included yet.)
+(No songs are included yet. The USB zip leaves this folder out until it holds songs, so installing from the zip never empties a box's offline library.)

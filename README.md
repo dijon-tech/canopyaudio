@@ -245,6 +245,10 @@ To run the checks locally: `pip install flask requests waitress pillow mutagen p
 - Web page passwords are stored as salted hashes.
 - Updates come only from this repository's releases and are checked against a checksum and their version number before installing.
 
-## Licensing note
+## License
+
+Canopy Audio is source-available under the [Canopy Audio License](LICENSE). You can install and use it for free on boxes you own or run, including in a business. Selling it, selling boxes with it preloaded, or distributing changed versions needs permission from DijonTech.
+
+## Licensing note (streaming services)
 
 Consumer streaming accounts (Spotify, Pandora, YouTube Music) are licensed for personal use. Playing them in a business is generally not covered, so commercial spaces need a business music service. The Spotify, Pandora and YouTube Music support uses community tools (go-librespot, pydora, yt-dlp). It isn't affiliated with or endorsed by those companies, and it can break when a service changes. See [THIRD-PARTY.md](THIRD-PARTY.md) for the software the installer downloads.

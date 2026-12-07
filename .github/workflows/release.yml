@@ -38,7 +38,10 @@ jobs:
           cp install-canopy.sh README.md canopy-audio-logo.svg canopy-audio-logo-light.svg canopy-mark.svg dist/usb/
           [ -f LICENSE ] && cp LICENSE dist/usb/ || true
           [ -f THIRD-PARTY.md ] && cp THIRD-PARTY.md dist/usb/ || true
-          cp -r "Music Offline" dist/usb/
+          # an empty Music Offline folder would make the installer empty a box's offline library, so ship it only with songs
+          if find "Music Offline" -type f \( -iname '*.mp3' -o -iname '*.flac' -o -iname '*.m4a' -o -iname '*.ogg' -o -iname '*.opus' -o -iname '*.wav' \) | grep -q .; then
+            cp -r "Music Offline" dist/usb/
+          fi
           (cd dist/usb && zip -qr "../canopy-audio-${V}-usb.zip" .)
           rm -rf dist/usb
           ls -l dist

@@ -60,3 +60,34 @@ def test_release_notes_exist():
 def test_readme_has_updates_section():
     t = (ROOT / "README.md").read_text()
     assert "## Updates" in t and "installer-previous.sh" in t and "Include test builds" in t
+
+
+def test_license_present_and_names_dijontech():
+    t = (ROOT / "LICENSE").read_text()
+    assert "DijonTech" in t and "THIRD-PARTY.md" in t
+
+
+def _build_zip(tmp_path, with_song):
+    repo = tmp_path / "repo"
+    shutil.copytree(ROOT, repo, ignore=shutil.ignore_patterns(".git", ".superpowers", "dist", "__pycache__", ".pytest_cache"))
+    if with_song:
+        (repo / "Music Offline" / "a.mp3").write_bytes(b"x")
+    wf = (ROOT / ".github/workflows/release.yml").read_text()
+    script = wf.split("- name: Build release files")[1].split("run: |")[1].split("- name:")[0]
+    script = "\n".join(l[10:] if l.startswith(" " * 10) else l for l in script.splitlines())
+    r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=repo, env={"V": "9.9.9", "PATH": "/usr/bin:/bin"},
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    import zipfile
+    return zipfile.ZipFile(repo / "dist" / "canopy-audio-9.9.9-usb.zip").namelist()
+
+
+@pytest.mark.skipif(shutil.which("zip") is None, reason="zip not installed")
+def test_usb_zip_leaves_out_empty_music_folder(tmp_path):
+    names = _build_zip(tmp_path, with_song=False)
+    assert "install-canopy.sh" in names and not any(n.startswith("Music Offline") for n in names)
+
+
+@pytest.mark.skipif(shutil.which("zip") is None, reason="zip not installed")
+def test_usb_zip_includes_music_when_songs_exist(tmp_path):
+    assert "Music Offline/a.mp3" in _build_zip(tmp_path, with_song=True)
