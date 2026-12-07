@@ -459,7 +459,8 @@ DEFAULT_CONFIG = {
     "cast_enabled": False,               # AirPlay / Bluetooth casting (admin switch)
     "cast_grace_seconds": 10,            # wait this long after a cast ends before resuming
     "radio_art_lookup": True,            # look up album art for radio songs (iTunes Search API)
-    "radio_art_lookup": True,            # look up album art for radio songs (iTunes Search API)
+    "update_channel": "stable",          # stable | test (System -> Updates: "Include test builds")
+    "update_daily_check": True,          # look for an update once a day (never installs on its own)
     "sources": {
         "spotify": {"enabled": True, "shuffle": True, "active": 0, "playlists": [],
                     "auth_mode": "device_auth"},
@@ -2367,13 +2368,16 @@ class Engine:
         if a == "save_settings":
             allowed = {"device_name": str, "boot_behavior": str, "silence_timeout": int,
                        "silence_threshold": int, "startup_grace": int, "retry_minutes": int,
-                       "cooldown_seconds": int, "cast_grace_seconds": int, "radio_art_lookup": bool}
+                       "cooldown_seconds": int, "cast_grace_seconds": int, "radio_art_lookup": bool,
+                       "update_channel": str, "update_daily_check": bool}
             with cfg.lock:
                 old_name = cfg.data["device_name"]
                 for k, t in allowed.items():
                     if k in cmd["settings"]:
                         cfg.data[k] = t(cmd["settings"][k])
                 cfg.data["cast_grace_seconds"] = min(120, max(3, cfg.data["cast_grace_seconds"]))
+                if cfg.data["update_channel"] not in ("stable", "test"):
+                    cfg.data["update_channel"] = "stable"
                 if cfg.data["boot_behavior"] not in ("always", "resume", "stopped"):
                     cfg.data["boot_behavior"] = "always"
                 cfg.save()
@@ -3599,6 +3603,7 @@ import io
 import ipaddress
 import json
 import os
+import random
 import re
 import secrets
 import shutil
@@ -3987,7 +3992,8 @@ def admin_required(fn):
 @app.context_processor
 def inject_user():
     return {"me": g.get("user"), "is_admin": g.get("is_admin", False), "addr": box_addresses(),
-            "brand": brand_ctx(), "theme": theme_colors(), "app_version": APP_VERSION}
+            "brand": brand_ctx(), "theme": theme_colors(), "app_version": APP_VERSION,
+            "update_dot": bool(g.get("is_admin")) and update_available()}
 
 
 def csrf_token():
@@ -4444,6 +4450,7 @@ def settings():
                 s[k] = int(f[k])
             s["cast_grace_seconds"] = min(120, max(3, int(f.get("cast_grace_seconds", 10))))
             s["radio_art_lookup"] = f.get("radio_art_lookup") == "on"
+            s["update_daily_check"] = f.get("update_daily_check") == "on"
         except (KeyError, ValueError):
             flash("Invalid value", "err")
             return redirect(url_for("settings"))
@@ -4613,6 +4620,122 @@ def branding_save(what):
     abort(404)
 
 
+# --------------------------------------------------------------------------- updates (System -> Updates)
+UPDATE_HELPER = os.environ.get("CANOPY_UPDATE_HELPER", "/usr/local/sbin/canopy-update")
+UPDATE_NET_DOWN = "Couldn't reach GitHub. Check the internet connection and try again."
+UPDATE_CACHE_SECONDS = 600
+_UPD = {"checked": None, "result": None, "until": 0.0}
+_UPD_LOCK = threading.Lock()
+
+
+def upd(action, *args, timeout=120):
+    """Run the root update helper through its sudo rule; it prints one JSON line."""
+    cmd = [UPDATE_HELPER, action, *args]
+    if os.geteuid() != 0:
+        cmd = ["sudo", "-n"] + cmd
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        out = r.stdout.strip()
+        return json.loads(out.splitlines()[-1]) if out else \
+            {"ok": False, "error": (r.stderr.strip() or "update helper gave no answer")[:300]}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "timed out"}
+    except (OSError, ValueError) as e:
+        return {"ok": False, "error": f"update helper unavailable ({e.__class__.__name__}) — re-run the installer"}
+
+
+def update_channel():
+    s = (eng_status() or {}).get("settings") or {}
+    return "test" if s.get("update_channel") == "test" else "stable"
+
+
+def check_updates(force):
+    """Newest installable release for this box's channel, cached for 10 minutes (force skips the cache)."""
+    now = time.time()
+    with _UPD_LOCK:
+        if not force and _UPD["result"] is not None and now < _UPD["until"]:
+            return _UPD["result"]
+    res = {"ok": True, "installed": APP_VERSION, "available": None, "error": None, "checked": now}
+    try:
+        rel = updates.pick_update(updates.fetch_releases(APP_REPO, APP_VERSION), APP_VERSION, update_channel())
+        if rel:
+            res["available"] = {"version": rel.version, "published": rel.published[:10], "notes": rel.notes,
+                                "prerelease": rel.prerelease}
+    except updates.UpdateCheckError:
+        res.update(ok=False, error=UPDATE_NET_DOWN)
+    with _UPD_LOCK:
+        _UPD.update(checked=now, result=res, until=now + UPDATE_CACHE_SECONDS)
+    return res
+
+
+def update_available():
+    r = _UPD["result"]
+    return bool(r and r.get("available"))
+
+
+def _daily_loop():
+    """Once a day, at a random time, look for an update so admins see a dot. Never installs anything."""
+    time.sleep(random.randint(0, 86399))
+    while True:
+        try:
+            s = (eng_status() or {}).get("settings") or {}
+            if s.get("update_daily_check", True):
+                check_updates(force=True)
+        except Exception:
+            pass
+        time.sleep(86400)
+
+
+def start_daily_check():
+    threading.Thread(target=_daily_loop, name="update-check", daemon=True).start()
+
+
+@app.route("/updates")
+@admin_required
+def updates_page():
+    return render_template("updates.html", r=_UPD["result"], installed=APP_VERSION, channel=update_channel())
+
+
+@app.route("/system/update/check", methods=["POST"])
+@admin_required
+def update_check():
+    return jsonify(check_updates(force=True))
+
+
+@app.route("/system/update/channel", methods=["POST"])
+@admin_required
+def update_set_channel():
+    body = request.get_json(force=True, silent=True) or {}
+    ch = "test" if body.get("test") is True else "stable"
+    r = eng("save_settings", settings={"update_channel": ch})
+    with _UPD_LOCK:
+        _UPD.update(checked=None, result=None, until=0.0)
+    return jsonify({"ok": bool(r.get("ok")), "channel": ch, "error": r.get("error")})
+
+
+@app.route("/system/update/apply", methods=["POST"])
+@admin_required
+def update_apply():
+    body = request.get_json(force=True, silent=True) or {}
+    v = str(body.get("version", ""))
+    avail = ((_UPD["result"] or {}).get("available") or {}).get("version")
+    if not avail or v != avail:
+        return jsonify({"ok": False, "error": "check for updates first"}), 409
+    return jsonify(upd("apply", v))
+
+
+@app.route("/system/update/status")
+def update_status():
+    # answers JSON (never a login redirect) so the page can tell "box restarting" from "signed out"
+    if current_user() is None:
+        return jsonify({"ok": False, "error": "login required"}), 401
+    if not g.is_admin:
+        return jsonify({"ok": False, "error": "admin only"}), 403
+    r = upd("status", timeout=30)
+    r["installed"] = APP_VERSION
+    return jsonify(r)
+
+
 # --------------------------------------------------------------------------- network (System -> Network)
 NET_HELPER = os.environ.get("CANOPY_NET_HELPER", "/usr/local/sbin/canopy-net")
 
@@ -4775,6 +4898,7 @@ def ts(t):
 
 if __name__ == "__main__":
     from waitress import serve
+    start_daily_check()
     serve(app, host=os.environ.get("STREAMER_UI_HOST", "0.0.0.0"), port=UI_PORT, threads=8)
 STREAMER_EOF_UI_PY
 printf '%s\n' "$CANOPY_VERSION" > "$APP_DIR/VERSION"
@@ -4792,9 +4916,9 @@ cat > /opt/streamer/templates/_macros.html <<'STREAMER_EOF_MACROS_HTML'
 <svg class="ic" width="{{ size }}" height="{{ size }}" aria-hidden="true" focusable="false"><use href="#{{ name }}"></use></svg>
 {%- endmacro %}
 
-{% macro main_nav(items, active, cls) -%}
+{% macro main_nav(items, active, cls, dot=None) -%}
 <nav class="{{ cls }}" aria-label="Main">
-  {% for key, href, label, ic in items %}<a href="{{ href }}" class="{{ 'on' if key == active }}" {{ 'aria-current="page"' if key == active }}>{{ icon(ic) }}<span>{{ label }}</span></a>{% endfor %}
+  {% for key, href, label, ic in items %}<a href="{{ href }}" class="{{ 'on' if key == active }}" {{ 'aria-current="page"' if key == active }}>{{ icon(ic) }}<span>{{ label }}</span>{% if key == dot %}<span class="dot upd-dot" aria-label="update available"></span>{% endif %}</a>{% endfor %}
 </nav>
 {%- endmacro %}
 STREAMER_EOF_MACROS_HTML
@@ -4930,6 +5054,7 @@ td.td-r{text-align:right;white-space:nowrap}
 .pill{display:inline-block;font-size:13px;font-weight:600;line-height:1.4;padding:2px 8px;border-radius:6px;background:var(--ground-2);color:var(--mut)}
 .pill.ok{color:var(--ok)}.pill.warn{color:var(--warn)}.pill.err{color:var(--err)}
 .dot{display:inline-block;width:8px;height:8px;border-radius:4px;background:var(--mut);flex:none}
+.dot.upd-dot{background:var(--accent);margin-left:6px;vertical-align:middle}
 .dot.play{background:var(--ok)}.dot.ready{background:color-mix(in srgb,var(--mut) 70%,transparent)}
 .dot.off{background:transparent;box-shadow:inset 0 0 0 1.5px var(--mut)}.dot.bad{background:var(--err)}.dot.cool{background:var(--warn)}
 .meter{height:6px;background:var(--field);border-radius:3px;overflow:hidden}
@@ -4990,13 +5115,13 @@ document.documentElement.style.setProperty('--on-accent',canopyOn(getComputedSty
 {% if me %}
 {% set ep = request.endpoint %}
 {% set section = 'sources' if ep in ('sources','spotify_import','pandora_import','radio_test') else
-                 'system' if ep in ('settings','branding','network','users_page','logs') else
+                 'system' if ep in ('settings','branding','network','users_page','logs','updates_page') else
                  'dashboard' if ep == 'dashboard' else '' %}
 {% set nav = [('dashboard', '/', 'Now Playing', 'i-now'), ('sources', '/sources', 'Sources', 'i-sources')] %}
 {% if is_admin %}{% set nav = nav + [('system', '/settings', 'System', 'i-system')] %}{% endif %}
 <aside class="side">
   <a class="brand" href="/"><img src="{{ brand.logo }}" alt=""><span>{{ brand.name }}</span></a>
-  {{ ui.main_nav(nav, section, 'sidebar') }}
+  {{ ui.main_nav(nav, section, 'sidebar', 'system' if update_dot) }}
   <div class="me">
     <a href="/password" title="Change my password">{{ ui.icon('i-user', 20) }}{{ me }}</a>
     <a href="/logout">{{ ui.icon('i-out', 20) }}Log out</a>
@@ -5009,7 +5134,7 @@ document.documentElement.style.setProperty('--on-accent',canopyOn(getComputedSty
 {% endif %}
 <main class="main"><div class="wrap">
 {% if me and section == 'system' %}
-  {{ ui.tabs([('settings','/settings','Settings'),('branding','/theme','Theme'),('network','/network','Network'),('users_page','/users','Users'),('logs','/logs','Logs')], ep, 'system') }}
+  {{ ui.tabs([('settings','/settings','Settings'),('branding','/theme','Theme'),('network','/network','Network'),('users_page','/users','Users'),('logs','/logs','Logs'),('updates_page','/updates','Updates' ~ (' <span class="dot upd-dot" aria-label="update available"></span>' if update_dot else ''))], ep, 'system') }}
 {% endif %}
 {% for cat, msg in get_flashed_messages(with_categories=true) %}<div class="flash {{ cat }}" role="status">{{ msg }}</div>{% endfor %}
 {% if st is defined and st is none %}<div class="flash err">The playback engine isn't responding. Check <code>systemctl status streamer-engine</code>.</div>{% endif %}
@@ -5023,7 +5148,7 @@ document.documentElement.style.setProperty('--on-accent',canopyOn(getComputedSty
 </div>{% endif %}
 <span class="powered" title="Canopy Audio: always-on music, any room, all the time">Powered by <img src="{{ url_for('static', filename='canopy-mark.svg') }}" alt=""><b>canopy<span> audio</span></b> <span class="ver">{{ app_version }}</span></span>
 </footer>
-{% if me %}{{ ui.main_nav(nav, section, 'tabs-bottom') }}{% endif %}
+{% if me %}{{ ui.main_nav(nav, section, 'tabs-bottom', 'system' if update_dot) }}{% endif %}
 <script>
 const IS_ADMIN={{ "true" if is_admin else "false" }};
 const CSRF=document.querySelector('meta[name=csrf]').content;
@@ -6153,6 +6278,101 @@ cat > /opt/streamer/templates/radio_test.html <<'STREAMER_EOF_RADIO_TEST_HTML'
 {% endblock %}
 STREAMER_EOF_RADIO_TEST_HTML
 
+cat > /opt/streamer/templates/updates.html <<'STREAMER_EOF_UPDATES_HTML'
+{% extends "base.html" %}{% block title %}Updates{% endblock %}
+{% block body %}
+<section class="sect" id="upd-main">
+  <h2>Software version</h2>
+  <p>Canopy Audio <b class="mono">{{ installed }}</b></p>
+  <p class="small mut" id="upd-checked">{% if r and r.checked %}Last checked {{ r.checked|ts }}{% else %}Not checked yet{% endif %}</p>
+
+  <div id="upd-result">
+  {% if r and not r.ok %}
+    <div class="flash err" role="status">{{ r.error }}</div>
+  {% elif r and r.available %}
+    <h2>{{ r.available.version }} is available</h2>
+    <p class="small mut">{% if r.available.published %}Published {{ r.available.published }}{% endif %}{% if r.available.prerelease %} · <span class="pill warn">test build</span>{% endif %}</p>
+    {% if r.available.notes %}<div class="upd-notes">{{ r.available.notes }}</div>{% endif %}
+    <p class="small mut">Settings, logins, accounts, theme and songs are kept. Music stops for a moment while it restarts.</p>
+    <div class="row" style="margin-top:12px"><button class="primary" id="upd-go" data-v="{{ r.available.version }}">Update to {{ r.available.version }}</button></div>
+  {% elif r %}
+    <p>You're running the current version, {{ installed }}.</p>
+  {% endif %}
+  </div>
+
+  <div class="row" style="margin-top:16px"><button id="upd-check">Check for updates</button><span class="small mut" id="upd-msg" role="status"></span></div>
+</section>
+
+<section class="sect" id="upd-chan">
+  <h2>Test builds</h2>
+  <label><input type="checkbox" id="upd-test" {{ 'checked' if channel == 'test' }}> Include test builds</label>
+  <p class="small mut">Test builds are early versions for trying out new features. Leave this off on boxes people rely on.</p>
+</section>
+
+<section class="sect" id="upd-progress" hidden>
+  <h2 id="upd-ptitle"></h2>
+  <p class="small mut" id="upd-pstate"></p>
+  <pre id="upd-log" hidden></pre>
+  <div class="row" id="upd-retry" hidden><button id="upd-again">Try again</button></div>
+</section>
+
+<style>
+.upd-notes{white-space:pre-wrap;background:var(--ground-2);border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin:10px 0;max-height:320px;overflow:auto;font-size:15px}
+.mono{font-family:var(--mono);font-weight:500}
+</style>
+<script>
+(function(){
+const CSRF=document.querySelector('meta[name=csrf]').content;
+const $=id=>document.getElementById(id);
+const post=(url,body)=>fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF':CSRF,'X-Requested-With':'fetch'},body:JSON.stringify(body||{})});
+$('upd-check').onclick=async()=>{
+  $('upd-check').disabled=true; $('upd-msg').textContent='Checking…';
+  try{ await post('/system/update/check'); }catch(e){}
+  location.reload();
+};
+$('upd-test').onchange=async e=>{
+  $('upd-msg').textContent='Saving…';
+  try{ const r=await (await post('/system/update/channel',{test:e.target.checked})).json();
+       $('upd-msg').textContent=r.ok?'Saved. Check for updates to see what’s available.':(r.error||'That didn’t work.');
+       if(!r.ok) e.target.checked=!e.target.checked;
+  }catch(err){ $('upd-msg').textContent='That didn’t work.'; e.target.checked=!e.target.checked; }
+};
+const go=$('upd-go');
+if(go) go.onclick=async()=>{
+  const v=go.dataset.v; go.disabled=true; $('upd-msg').textContent='Starting…';
+  let r; try{ r=await (await post('/system/update/apply',{version:v})).json(); }catch(e){ r={ok:false,error:'That didn’t work. Try again.'}; }
+  if(!r.ok){ $('upd-msg').textContent=r.error||'That didn’t work.'; go.disabled=false; return; }
+  watch(v);
+};
+$('upd-again').onclick=()=>location.reload();
+function watch(v){
+  $('upd-main').hidden=true; $('upd-chan').hidden=true; $('upd-progress').hidden=false;
+  $('upd-ptitle').textContent='Updating to '+v+'… this can take up to 30 minutes on small boxes';
+  const started=Date.now(), LABEL={downloading:'Downloading…',verifying:'Checking the download…',installing:'Installing…'};
+  const tick=async()=>{
+    if(Date.now()-started>45*60*1000){ $('upd-pstate').textContent='Still working — check System → Logs'; return; }
+    let s=null;
+    try{ const res=await fetch('/system/update/status',{headers:{'X-Requested-With':'fetch'},cache:'no-store'});
+         if(res.status===401){ location.href='/login?next=/updates'; return; }
+         s=await res.json(); }catch(e){ s=null; }
+    if(!s){ $('upd-pstate').textContent='Restarting… this page reconnects on its own.'; return setTimeout(tick,3000); }
+    if(s.state==='done' && s.installed===v){ $('upd-ptitle').textContent='Updated to '+v; $('upd-pstate').textContent=''; return setTimeout(()=>location.reload(),2000); }
+    if(s.state==='failed'){
+      $('upd-ptitle').textContent='The update didn’t finish';
+      $('upd-pstate').textContent=s.error||'';
+      if(s.log_tail && s.log_tail.length){ $('upd-log').textContent=s.log_tail.join('\n'); $('upd-log').hidden=false; }
+      $('upd-retry').hidden=false; return;
+    }
+    $('upd-pstate').textContent=LABEL[s.state]||'Restarting… this page reconnects on its own.';
+    setTimeout(tick,3000);
+  };
+  tick();
+}
+})();
+</script>
+{% endblock %}
+STREAMER_EOF_UPDATES_HTML
+
 cat > /opt/streamer/templates/settings.html <<'STREAMER_EOF_SETTINGS_HTML'
 {% extends "base.html" %}{% block title %}Settings{% endblock %}
 {% block body %}
@@ -6182,6 +6402,8 @@ cat > /opt/streamer/templates/settings.html <<'STREAMER_EOF_SETTINGS_HTML'
     <div><label>Resume after a cast (seconds)</label><input type="number" min="3" max="120" name="cast_grace_seconds" value="{{ s.cast_grace_seconds or 10 }}"></div>
     <div><label><input type="checkbox" name="radio_art_lookup" {{ 'checked' if s.radio_art_lookup is not defined or s.radio_art_lookup }}> Look up album art for radio songs</label>
       <div class="small mut">Sends the artist and song name to Apple's iTunes search to find the cover.</div></div>
+    <div><label><input type="checkbox" name="update_daily_check" {{ 'checked' if s.update_daily_check is not defined or s.update_daily_check }}> Check for updates once a day</label>
+      <div class="small mut">Shows a dot on System when a new version is out. It never installs anything on its own.</div></div>
   </div>
   <div style="margin-top:16px"><button class="primary">Save settings</button></div>
 </form>
