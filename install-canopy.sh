@@ -1,6 +1,6 @@
 #!/bin/bash
 # =============================================================================
-#  Canopy Audio 3.3 — installer
+#  Canopy Audio — installer (version: see CANOPY_VERSION below)
 #  Debian 12 / Ubuntu 22.04+ (amd64 or arm64, incl. Raspberry Pi OS 64-bit)
 #
 #  Always-on music · any room · all the time. Spotify, Pandora, internet radio,
@@ -25,6 +25,8 @@ APP_DIR=/opt/streamer
 DATA_DIR=/var/lib/streamer
 MUSIC_DIR=/srv/music
 SVC_USER=streamer
+CANOPY_VERSION="3.4.0-test.1"
+CANOPY_REPO="${CANOPY_REPO:-dijon-tech/canopyaudio}"
 
 log()  { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m!!  %s\033[0m\n' "$*"; }
@@ -389,7 +391,15 @@ from airplay import AirPlay
 from bt import BluetoothManager
 from art import ArtCache, itunes_lookup, local_art, parse_radio_title
 
-VERSION = "3.3.0"
+def _read_version(path=os.environ.get("CANOPY_VERSION_FILE", "/opt/streamer/VERSION")):
+    try:
+        with open(path) as f:
+            return f.read().strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
+VERSION = _read_version()
 DATA = os.environ.get("STREAMER_DATA", "/var/lib/streamer")
 RUN = os.environ.get("STREAMER_RUN", "/run/streamer")
 LOGDIR = os.path.join(DATA, "logs")
@@ -3489,6 +3499,31 @@ from urllib.parse import urljoin, urlparse
 from werkzeug.security import check_password_hash, generate_password_hash
 
 DATA = os.environ.get("STREAMER_DATA", "/var/lib/streamer")
+VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(-test\.[0-9]+)?")
+REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def read_version(path):
+    """The installed Canopy version from /opt/streamer/VERSION, or "unknown" if missing or garbled."""
+    try:
+        with open(path, errors="replace") as f:
+            v = f.read().strip()
+    except OSError:
+        return "unknown"
+    return v if VERSION_RE.fullmatch(v) else "unknown"
+
+
+def read_repo(path):
+    try:
+        with open(path) as f:
+            r = f.read().strip()
+    except OSError:
+        r = ""
+    return r if REPO_RE.fullmatch(r) else "dijon-tech/canopyaudio"
+
+
+APP_VERSION = read_version(os.environ.get("CANOPY_VERSION_FILE", "/opt/streamer/VERSION"))
+APP_REPO = read_repo(os.environ.get("CANOPY_REPO_FILE", "/opt/streamer/REPO"))
 ENGINE = "http://127.0.0.1:" + os.environ.get("STREAMER_API_PORT", "8701")
 UI_FILE = os.path.join(DATA, "ui.json")
 YT_COOKIES = os.path.join(DATA, "yt-cookies.txt")
@@ -3833,7 +3868,7 @@ def admin_required(fn):
 @app.context_processor
 def inject_user():
     return {"me": g.get("user"), "is_admin": g.get("is_admin", False), "addr": box_addresses(),
-            "brand": brand_ctx(), "theme": theme_colors()}
+            "brand": brand_ctx(), "theme": theme_colors(), "app_version": APP_VERSION}
 
 
 def csrf_token():
@@ -4623,6 +4658,8 @@ if __name__ == "__main__":
     from waitress import serve
     serve(app, host=os.environ.get("STREAMER_UI_HOST", "0.0.0.0"), port=UI_PORT, threads=8)
 STREAMER_EOF_UI_PY
+printf '%s\n' "$CANOPY_VERSION" > "$APP_DIR/VERSION"
+printf '%s\n' "$CANOPY_REPO" > "$APP_DIR/REPO"
 
 cat > /opt/streamer/templates/_macros.html <<'STREAMER_EOF_MACROS_HTML'
 {% macro tabs(items, active, id, mode='link') -%}
@@ -4789,6 +4826,7 @@ footer code{background:none;border:0;padding:0;color:var(--fg)}
 .powered{display:inline-flex;align-items:center;gap:7px;color:var(--mut);text-decoration:none}
 .powered img{width:18px;height:18px}
 .powered b{color:var(--fg);font-weight:700}.powered b span{font-weight:400}
+.powered .ver{font-family:var(--mono);font-size:12px;color:var(--mut)}
 @media (min-width:900px){body.nav footer{margin-left:var(--side)}}
 @media (max-width:899px){footer{padding:8px 16px 24px}}
 @media (max-width:700px){
@@ -4864,7 +4902,7 @@ document.documentElement.style.setProperty('--on-accent',canopyOn(getComputedSty
   {% for n in addr.names[:1] %}<code>{{ n }}</code>{% endfor %}
   {% if addr.ip_url %}<code>{{ addr.ip_url }}</code>{% endif %}
 </div>{% endif %}
-<span class="powered" title="Canopy Audio: always-on music, any room, all the time">Powered by <img src="{{ url_for('static', filename='canopy-mark.svg') }}" alt=""><b>canopy<span> audio</span></b></span>
+<span class="powered" title="Canopy Audio: always-on music, any room, all the time">Powered by <img src="{{ url_for('static', filename='canopy-mark.svg') }}" alt=""><b>canopy<span> audio</span></b> <span class="ver">{{ app_version }}</span></span>
 </footer>
 {% if me %}{{ ui.main_nav(nav, section, 'tabs-bottom') }}{% endif %}
 <script>
@@ -10358,6 +10396,13 @@ else
 fi
 chown -R "$SVC_USER:$SVC_USER" "$MUSIC_DIR"
 
+# keep a copy of this installer: the web page's updater saves it as installer-previous.sh before an update
+install -d -m 0755 -o root -g root /var/lib/canopy-update
+SELF="$SRC_DIR/$(basename "${BASH_SOURCE[0]}")"
+if [ -f "$SELF" ] && [ "$(readlink -f "$SELF")" != /var/lib/canopy-update/installer-current.sh ]; then
+    install -m 0644 -o root -g root "$SELF" /var/lib/canopy-update/installer-current.sh
+fi
+
 chown -R root:root "$APP_DIR"
 find "$APP_DIR" -path "$APP_DIR/venv" -prune -o -type f -exec chmod 0644 {} +
 chmod 755 "$APP_DIR/hooks/cast-hook"                 # shairport-sync runs it when a phone starts/stops casting
@@ -11265,7 +11310,7 @@ ADMINS=$("$APP_DIR/venv/bin/python" "$APP_DIR/users_cli.py" list | awk '$2=="adm
 cat <<EOF
 
   ┌──────────────────────────────────────────────────────────────────────┐
-     Canopy Audio $( [ "$UPGRADE" = 1 ] && echo upgraded || echo installed ).
+     Canopy Audio $CANOPY_VERSION $( [ "$UPGRADE" = 1 ] && echo upgraded || echo installed ).
 
      Web page:      $( [ "$MDNS_NAME" != none ] && [ "$MDNS_NAME" != "$HOSTL" ] && echo "http://${MDNS_NAME}.local${PORT_SUFFIX}/   or   " )http://${HOSTL}.local${PORT_SUFFIX}/
                     http://${IP}${PORT_SUFFIX}/   (the IP can change; the .local names follow it)
