@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and setup help
+    url: https://github.com/dijon-tech/canopyaudio/discussions/categories/q-a
+    about: Ask how to set something up, or get help from other Canopy Audio users.
+  - name: Share your setup or an idea
+    url: https://github.com/dijon-tech/canopyaudio/discussions
+    about: Show where you run Canopy Audio and talk about what should come next.
+  - name: Report a security problem
+    url: https://github.com/dijon-tech/canopyaudio/security/advisories/new
+    about: Please report security issues privately, not as a public issue.

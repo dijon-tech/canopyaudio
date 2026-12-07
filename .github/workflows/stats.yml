@@ -1,0 +1,44 @@
+name: stats
+# Once a day, record release downloads, stars and (with a TRAFFIC_TOKEN secret) page views,
+# clones and referrers to CSV files on the `stats` branch. GitHub itself only keeps 14 days of traffic.
+on:
+  schedule:
+    - cron: '23 11 * * *'   # 05:23 Central
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stats
+  cancel-in-progress: false
+
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: main
+
+      - name: Check out the stats branch (created on the first run)
+        run: |
+          git init -q stats && cd stats
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          if git fetch -q --depth 1 origin stats; then git checkout -q -b stats FETCH_HEAD
+          else git checkout -q --orphan stats; fi
+
+      - name: Record today's numbers
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TRAFFIC_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
+        run: python3 main/tools/record-stats.py stats >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save to the stats branch
+        working-directory: stats
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -qm "stats: $(date -u +%F)"
+          git push -q origin HEAD:stats
