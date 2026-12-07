@@ -4542,7 +4542,7 @@ def branding_old():
 def branding():
     host = socket.gethostname().split(".")[0].lower()
     return render_template("branding.html", b=load_brand(), themes=THEMES, mdns=mdns_name(),
-                           mdns_state=mdns_state(), host=host)
+                           mdns_state=mdns_state(), host=host, port_st=portcmd("status"), ui_port=UI_PORT)
 
 
 @app.route("/theme/<what>", methods=["POST"])
@@ -4737,6 +4737,47 @@ def update_status():
 
 
 # --------------------------------------------------------------------------- network (System -> Network)
+# --------------------------------------------------------------------------- web page port (System -> Theme)
+PORT_HELPER = os.environ.get("CANOPY_PORT_HELPER", "/usr/local/sbin/canopy-port")
+
+
+def portcmd(action, *args, timeout=30):
+    """Run the root port helper through its sudo rule; it prints one JSON line."""
+    cmd = [PORT_HELPER, action, *args]
+    if os.geteuid() != 0:
+        cmd = ["sudo", "-n"] + cmd
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        out = r.stdout.strip()
+        return json.loads(out.splitlines()[-1]) if out else \
+            {"ok": False, "error": (r.stderr.strip() or "port helper gave no answer")[:300]}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "timed out"}
+    except (OSError, ValueError) as e:
+        return {"ok": False, "error": f"port helper unavailable ({e.__class__.__name__}) — re-run the installer"}
+
+
+@app.route("/api/port/<action>", methods=["GET", "POST"])
+@admin_required
+def api_port(action):
+    if action == "status":
+        return jsonify(portcmd("status"))
+    if action == "check":
+        return jsonify(portcmd("check", str(request.args.get("p", "")).strip()[:6]))
+    if request.method != "POST":
+        abort(405)
+    if action == "apply":
+        body = request.get_json(force=True, silent=True) or {}
+        r = portcmd("apply", str(body.get("port", "")).strip()[:6])
+        if r.get("ok"):
+            _ADDR["v"] = None
+        return jsonify(r)
+    if action == "keep":
+        _ADDR["v"] = None
+        return jsonify(portcmd("keep"))
+    abort(404)
+
+
 NET_HELPER = os.environ.get("CANOPY_NET_HELPER", "/usr/local/sbin/canopy-net")
 
 
@@ -5881,6 +5922,14 @@ cat > /opt/streamer/templates/branding.html <<'STREAMER_EOF_BRANDING_HTML'
 {% extends "base.html" %}{% block title %}Theme{% endblock %}
 {% macro csrf() %}<input type="hidden" name="csrf" value="{{ csrf_token() }}">{% endmacro %}
 {% block body %}
+{% if port_st and port_st.pending %}
+<div class="card" id="port-keep" style="border-color:var(--warn)">
+  <h2>Keep port {{ port_st.port }}?</h2>
+  <p>The web page moved from port {{ port_st.old_port }} to port {{ port_st.port }}. If you can see this, it works.
+  Press <b>Keep</b>, or it goes back to port {{ port_st.old_port }} in <b id="port-left" data-left="{{ port_st.seconds_left }}">{{ port_st.seconds_left }}</b> seconds.</p>
+  <button class="primary" id="port-keep-btn">Keep port {{ port_st.port }}</button>
+</div>
+{% endif %}
 <p class="small mut" style="margin:0 0 16px">Make the page look like your business: its name, logo, colors and the easy web address. Changes apply to everyone right away.</p>
 
 <div class="grid">
@@ -5914,6 +5963,19 @@ cat > /opt/streamer/templates/branding.html <<'STREAMER_EOF_BRANDING_HTML'
       <button class="primary">Save address</button>
       {% if mdns %}<button name="none" value="1" onclick="return confirm('Turn off the extra name? http://{{ host }}.local/ keeps working.')">Turn off</button>{% endif %}
     </div>
+  </form>
+
+  {# ---------- port #}
+  <form class="card" id="port" onsubmit="return false">
+    <h2>Web page port</h2>
+    <label>Port</label>
+    <div class="row" style="flex-wrap:nowrap;align-items:center">
+      <input type="number" name="port" id="port-in" value="{{ ui_port }}" min="1" max="65535" style="max-width:9em">
+      <span class="pill" id="port-pill">current</span>
+    </div>
+    <p class="small mut">Port 80 gives the plain address <b>http://{{ mdns or host }}.local/</b>. Pick another port (such as 8090) only if this computer already runs a website on 80.
+    After you apply, the page moves to the new address and you have 3 minutes to press <b>Keep</b>; if the new address doesn't work, the old port comes back by itself.</p>
+    <button class="primary" id="port-apply">Change port</button>
   </form>
 </div>
 
@@ -6051,6 +6113,44 @@ document.querySelectorAll('.chex').forEach(i=>i.addEventListener('input',()=>{
   i.style.borderColor=okHex(v)?'':'var(--err)';
   if(okHex(v)){ i.value=v; syncCustom(i.dataset.k,v); }
 }));
+
+// web page port: live check, apply + move, Keep countdown
+const pjson=(url,opt)=>fetch(url,Object.assign({headers:{'Content-Type':'application/json','X-CSRF':CSRF,'X-Requested-With':'fetch'}},opt||{})).then(r=>r.json()).catch(()=>({ok:false,error:"couldn't reach the box"}));
+const portIn=document.getElementById('port-in'), portPill=document.getElementById('port-pill'), portBtn=document.getElementById('port-apply');
+const pill=(cls,txt)=>{ portPill.className='pill'+(cls?' '+cls:''); portPill.textContent=txt; };
+let portT=null;
+function portCheck(){
+  const v=portIn.value.trim();
+  pjson('/api/port/check?p='+encodeURIComponent(v)).then(r=>{
+    if(portIn.value.trim()!==v) return;
+    if(!r.ok){ pill('err',r.error); portBtn.disabled=true; return; }
+    if(r.current){ pill('','current'); portBtn.disabled=true; }
+    else if(r.free){ pill('ok','free'); portBtn.disabled=false; }
+    else { pill('err','used by '+r.owner); portBtn.disabled=true; }
+  });
+}
+if(portIn){
+  portBtn.disabled=true;
+  portIn.addEventListener('input',()=>{ clearTimeout(portT); pill('','checking…'); portBtn.disabled=true; portT=setTimeout(portCheck,400); });
+  portBtn.addEventListener('click',()=>{
+    const p=parseInt(portIn.value,10);
+    if(!confirm('Move the web page to port '+p+'?\n\nThis page will move to the new address. You then have 3 minutes to press Keep, or the old port comes back.')) return;
+    portBtn.disabled=true; portBtn.textContent='Changing…';
+    pjson('/api/port/apply',{method:'POST',body:JSON.stringify({port:String(p)})}).then(r=>{
+      if(!r.ok){ pill('err',r.error); portBtn.textContent='Change port'; return; }
+      portBtn.textContent='Moving to the new address…';
+      const url=location.protocol+'//'+location.hostname+(r.port===80?'':':'+r.port)+'/theme';
+      setTimeout(()=>{ location.href=url; },4000);
+    });
+  });
+}
+const keepBtn=document.getElementById('port-keep-btn'), leftEl=document.getElementById('port-left');
+if(keepBtn){
+  let left=parseInt(leftEl.dataset.left,10)||0;
+  const tick=setInterval(()=>{ left=Math.max(0,left-1); leftEl.textContent=left; if(!left) clearInterval(tick); },1000);
+  keepBtn.addEventListener('click',()=>{ keepBtn.disabled=true;
+    pjson('/api/port/keep',{method:'POST'}).then(r=>{ if(r.ok) location.reload(); else { keepBtn.disabled=false; alert(r.error); } }); });
+}
 </script>
 {% endblock %}
 STREAMER_EOF_BRANDING_HTML
