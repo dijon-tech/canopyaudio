@@ -155,3 +155,11 @@ def test_motd_reads_port_at_login(extracted, tmp_path, port, want, absent):
 def test_upgrade_still_reads_port_from_unit():
     assert "CUR_PORT=$(sed -n 's/^Environment=STREAMER_UI_PORT=//p' /etc/systemd/system/streamer-ui.service" \
         in INST.read_text()
+
+
+def test_installer_undoes_pending_port_change_before_reading_port():          # review #7
+    t = INST.read_text()
+    i_undo = t.find("/usr/local/sbin/canopy-port _revert")
+    i_read = t.find("CUR_PORT=$(sed -n 's/^Environment=STREAMER_UI_PORT=//p'")
+    assert 0 <= i_undo < i_read
+    assert "[ -f /var/lib/canopy-port/pending.json ]" in t[:i_read]

@@ -155,7 +155,7 @@ def box(P, tmp_path, ui_unit_text):
         clock = {"t": now}
         env = P.Env(ui_unit=tmp_path / "ui.service", mdns_unit=tmp_path / "mdns.service",
                     avahi=tmp_path / "avahi.service", pending=tmp_path / "state" / "pending.json",
-                    run=run, now=lambda: clock["t"])
+                    lock=tmp_path / "run" / "canopy-port.lock", run=run, now=lambda: clock["t"])
         return env, run, clock
     return make
 
@@ -191,7 +191,7 @@ def test_apply_schedules_rollback_and_ui_restart(P, box):
     P.apply("80", env)
     assert run.has("systemctl", "daemon-reload")
     assert run.has("systemctl", "restart", "streamer-mdns")
-    assert run.has("systemd-run", "--unit=canopy-port-rollback", "--on-active=185s",
+    assert run.has("systemd-run", "--unit=canopy-port-rollback", "--collect", "--quiet", "--on-active=185s",
                    "/usr/local/sbin/canopy-port", "_revert")
     last = run.calls[-1]
     assert last[0] == "systemd-run" and "--on-active=2s" in last and last[-3:] == ["systemctl", "restart", "streamer-ui"]
@@ -312,3 +312,108 @@ def test_boot_revert_never_waits_on_units_ordered_after_it(P, box):
     assert blocking == []
     assert not any(c[0] == "systemd-run" for c in run.calls)
     assert ports(P, env) == (27, "27", "27")
+
+
+# =========================================================================== final-review fixes
+import fcntl  # noqa: E402
+
+
+class FailingRun(Run):
+    """Run whose calls matching `when` fail (returncode 1) or raise."""
+
+    def __init__(self, when, raise_exc=None, **kw):
+        super().__init__(**kw)
+        self.when, self.raise_exc = when, raise_exc
+
+    def __call__(self, argv, **kw):
+        r = super().__call__(argv, **kw)
+        if self.when(list(argv)):
+            if self.raise_exc:
+                raise self.raise_exc
+            return subprocess.CompletedProcess(argv, 1, "", "Unit canopy-port-rollback.timer already exists")
+        return r
+
+
+def _env(P, box, run):
+    env, _, clock = box()
+    env.run = run
+    return env
+
+
+def test_apply_refuses_when_safety_timer_wont_start(P, box):             # review #1
+    run = FailingRun(lambda a: a[0] == "systemd-run" and "--unit=canopy-port-rollback" in a)
+    env = _env(P, box, run)
+    with pytest.raises(P.Fail, match="safety timer"):
+        P.apply("80", env)
+    assert ports(P, env) == (27, "27", "27")
+    assert not env.pending.exists()
+
+
+def test_safety_timer_armed_before_files_change(P, box):                  # review #1
+    env, run, _ = box()
+    P.apply("80", env)
+    i_timer = next(i for i, c in enumerate(run.calls) if "--unit=canopy-port-rollback" in c)
+    i_reload = run.calls.index(["systemctl", "daemon-reload"])
+    assert i_timer < i_reload
+    t = run.calls[i_timer]
+    assert "--collect" in t
+
+
+def test_reload_failure_after_write_keeps_undo(P, box):                   # review #2
+    run = FailingRun(lambda a: a == ["systemctl", "restart", "streamer-mdns"],
+                     raise_exc=subprocess.TimeoutExpired("systemctl", 60))
+    env = _env(P, box, run)
+    with pytest.raises(Exception):
+        P.apply("80", env)
+    assert env.pending.exists(), "pending must survive so the timer/boot can undo"
+    assert json.loads(env.pending.read_text())["old_port"] == 27
+    env.run = Run()
+    P.revert(env)
+    assert ports(P, env) == (27, "27", "27")
+
+
+def test_pattern_failure_before_write_cleans_up(P, box):                  # review #2
+    env, run, _ = box()
+    env.avahi.write_text("broken")
+    with pytest.raises(P.Fail):
+        P.apply("80", env)
+    assert not env.pending.exists()
+    assert ["systemctl", "stop", "canopy-port-rollback.timer"] in run.calls
+    assert P.read_ui_port(env.ui_unit.read_text()) == 27
+
+
+@pytest.mark.parametrize("action", ["apply", "keep", "revert", "boot"])
+def test_actions_wait_for_the_lock(P, box, action):                       # review #3
+    env, _, _ = box()
+    env.lock_timeout = 0.2
+    env.lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(env.lock, "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(P.Fail, match="busy"):
+            getattr(P, action)(*(["80"] if action == "apply" else []), env)
+
+
+def test_keep_after_revert_does_not_close_both_ports(P, box):             # review #3
+    env, run, _ = box(ufw="active")
+    P.apply("80", env)
+    P.revert(env)
+    run.calls.clear()
+    P.keep(env)
+    assert not any(c[:2] == ["ufw", "delete"] for c in run.calls)
+
+
+@pytest.mark.parametrize("port", ["6000", "10080", "5060", "22", "25", "6667", "4190"])
+def test_browser_blocked_ports_refused(P, port):                         # review #4
+    with pytest.raises(P.Fail, match="refuse"):
+        P.parse_port(port)
+
+
+@pytest.mark.parametrize("port", ["32768", "45000", "60999"])
+def test_airplay_stream_range_refused(P, port):                          # review #8
+    with pytest.raises(P.Fail, match="AirPlay"):
+        P.parse_port(port)
+
+
+@pytest.mark.parametrize("port", ["80", "8080", "8090", "27", "32767", "61000"])
+def test_common_ports_still_allowed(P, port):
+    assert P.parse_port(port) == int(port)

@@ -113,3 +113,32 @@ def test_addresses_follow_port(ui_mod, monkeypatch, port, ip_url, name_url):
     ui_mod._ADDR["v"] = None
     assert a["ip_url"] == ip_url
     assert name_url in a["names"]
+
+
+# --------------------------------------------------------------------------- final-review fixes
+def test_theme_addresses_show_port(helper, admin_client, ui_mod, monkeypatch):    # review #6
+    monkeypatch.setattr(ui_mod, "mdns_name", lambda: "jakemusic")
+    html = admin_client.get("/theme").text
+    assert re.search(r"<b>http://[a-z0-9-]+\.local:27/</b> always works too", html)
+    assert re.search(r"Turn off the extra name\? http://[a-z0-9-]+\.local:27/ keeps working", html)
+
+
+def test_theme_port_80_has_no_suffix(helper, admin_client, ui_mod, monkeypatch):
+    monkeypatch.setattr(ui_mod, "UI_PORT", 80)
+    monkeypatch.setattr(ui_mod, "mdns_name", lambda: "jakemusic")
+    html = admin_client.get("/theme").text
+    assert re.search(r"<b>http://[a-z0-9-]+\.local/</b> always works too", html)
+
+
+def test_redirect_waits_for_new_address(helper, admin_client):                   # review #5
+    html = admin_client.get("/theme").text
+    script = html[html.index("// web page port"):]
+    assert "mode:'no-cors'" in script
+
+
+def test_countdown_end_goes_back_to_old_port(helper, admin_client):              # review #5
+    helper["status"] = dict(PENDING)
+    html = admin_client.get("/theme").text
+    assert 'data-old="27"' in html
+    script = html[html.index("// web page port"):]
+    assert "dataset.old" in script

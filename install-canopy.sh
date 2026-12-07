@@ -81,6 +81,10 @@ if [ "$UPGRADE" = 1 ]; then
     _m=$(sed -n 's/^Environment=STREAMER_MDNS_NAME=//p' /etc/systemd/system/streamer-ui.service | head -1)
     [ -n "$_m" ] && CUR_MDNS=$_m
     [ -s "$DATA_DIR/mdns-name" ] && CUR_MDNS=$(head -1 "$DATA_DIR/mdns-name" | tr -d '[:space:]')
+    # a web page port change still waiting for Keep is undone first, so this install starts from a settled port
+    if [ -f /var/lib/canopy-port/pending.json ] && [ -x /usr/local/sbin/canopy-port ]; then
+        /usr/local/sbin/canopy-port _revert >/dev/null 2>&1 || true
+    fi
     CUR_PORT=$(sed -n 's/^Environment=STREAMER_UI_PORT=//p' /etc/systemd/system/streamer-ui.service | head -1)
     CUR_PORT=${CUR_PORT:-80}
     [ -f /etc/systemd/logind.conf.d/streamer.conf ] && CUR_HARDEN=yes || CUR_HARDEN=no
@@ -5922,11 +5926,12 @@ cat > /opt/streamer/templates/branding.html <<'STREAMER_EOF_BRANDING_HTML'
 {% extends "base.html" %}{% block title %}Theme{% endblock %}
 {% macro csrf() %}<input type="hidden" name="csrf" value="{{ csrf_token() }}">{% endmacro %}
 {% block body %}
+{% set psfx = '' if ui_port == 80 else ':' ~ ui_port %}
 {% if port_st and port_st.pending %}
 <div class="card" id="port-keep" style="border-color:var(--warn)">
   <h2>Keep port {{ port_st.port }}?</h2>
   <p>The web page moved from port {{ port_st.old_port }} to port {{ port_st.port }}. If you can see this, it works.
-  Press <b>Keep</b>, or it goes back to port {{ port_st.old_port }} in <b id="port-left" data-left="{{ port_st.seconds_left }}">{{ port_st.seconds_left }}</b> seconds.</p>
+  Press <b>Keep</b>, or it goes back to port {{ port_st.old_port }} in <b id="port-left" data-left="{{ port_st.seconds_left }}" data-old="{{ port_st.old_port }}">{{ port_st.seconds_left }}</b> seconds.</p>
   <button class="primary" id="port-keep-btn">Keep port {{ port_st.port }}</button>
 </div>
 {% endif %}
@@ -5958,10 +5963,10 @@ cat > /opt/streamer/templates/branding.html <<'STREAMER_EOF_BRANDING_HTML'
       {% elif ms and ms.name == mdns and not ms.ok %}<span class="pill err">{{ ms.msg }}</span>
       {% else %}<span class="pill warn">updating… refresh in a few seconds</span>{% endif %}
     </div>
-    <p class="small mut">Use a different name for each box on the same network. <b>http://{{ host }}.local/</b> always works too.</p>
+    <p class="small mut">Use a different name for each box on the same network. <b>http://{{ host }}.local{{ psfx }}/</b> always works too.</p>
     <div class="row">
       <button class="primary">Save address</button>
-      {% if mdns %}<button name="none" value="1" onclick="return confirm('Turn off the extra name? http://{{ host }}.local/ keeps working.')">Turn off</button>{% endif %}
+      {% if mdns %}<button name="none" value="1" onclick="return confirm('Turn off the extra name? http://{{ host }}.local{{ psfx }}/ keeps working.')">Turn off</button>{% endif %}
     </div>
   </form>
 
@@ -6139,15 +6144,21 @@ if(portIn){
     pjson('/api/port/apply',{method:'POST',body:JSON.stringify({port:String(p)})}).then(r=>{
       if(!r.ok){ pill('err',r.error); portBtn.textContent='Change port'; return; }
       portBtn.textContent='Moving to the new address…';
-      const url=location.protocol+'//'+location.hostname+(r.port===80?'':':'+r.port)+'/theme';
-      setTimeout(()=>{ location.href=url; },4000);
+      const origin=location.protocol+'//'+location.hostname+(r.port===80?'':':'+r.port);
+      // wait until the web page answers on the new port (it restarts a couple of seconds after Apply)
+      const t0=Date.now(), go=()=>{ location.href=origin+'/theme'; };
+      const probe=()=>fetch(origin+'/login',{mode:'no-cors',cache:'no-store'}).then(go,()=>{ Date.now()-t0>25000?go():setTimeout(probe,1000); });
+      setTimeout(probe,3000);
     });
   });
 }
 const keepBtn=document.getElementById('port-keep-btn'), leftEl=document.getElementById('port-left');
 if(keepBtn){
   let left=parseInt(leftEl.dataset.left,10)||0;
-  const tick=setInterval(()=>{ left=Math.max(0,left-1); leftEl.textContent=left; if(!left) clearInterval(tick); },1000);
+  const old=parseInt(leftEl.dataset.old,10);
+  const back=()=>{ location.href=location.protocol+'//'+location.hostname+(old===80?'':':'+old)+'/theme'; };
+  const tick=setInterval(()=>{ left=Math.max(0,left-1); leftEl.textContent=left;
+    if(!left){ clearInterval(tick); keepBtn.disabled=true; keepBtn.textContent='Going back to port '+old+'…'; setTimeout(back,12000); } },1000);
   keepBtn.addEventListener('click',()=>{ keepBtn.disabled=true;
     pjson('/api/port/keep',{method:'POST'}).then(r=>{ if(r.ok) location.reload(); else { keepBtn.disabled=false; alert(r.error); } }); });
 }
@@ -11857,17 +11868,26 @@ Runs as root through one sudoers rule that allows exactly:
 Internal (timers and boot only, not in sudoers): _revert, _boot.
 Prints one JSON line: {"ok": true, ...} or {"ok": false, "error": "..."}.
 """
+import fcntl
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 RESERVED = {3678: "Spotify (go-librespot)", 7000: "AirPlay", 8701: "the Canopy engine"}
+AIRPLAY_STREAMS = range(32768, 61000)        # TCP range Canopy opens for AirPlay 2 streams
+# Ports web browsers refuse to open (Chrome/Edge/Safari/Firefox "unsafe port" lists).
+BROWSER_BLOCKED = frozenset([
+    1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104,
+    109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515,
+    526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049,
+    3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080])
 
 
 class Fail(Exception):
@@ -11882,6 +11902,10 @@ def parse_port(s):
     p = int(s)
     if p in RESERVED:
         raise Fail(f"Port {p} is used by {RESERVED[p]}.")
+    if p in AIRPLAY_STREAMS:
+        raise Fail(f"Ports 32768-60999 are kept for AirPlay; pick another (such as 8090).")
+    if p in BROWSER_BLOCKED:
+        raise Fail(f"Web browsers refuse to open port {p}; pick another (such as 8090).")
     return p
 
 
@@ -11940,6 +11964,8 @@ class Env:
     mdns_unit: Path = Path("/etc/systemd/system/streamer-mdns.service")
     avahi: Path = Path("/etc/avahi/services/canopy-audio.service")
     pending: Path = Path("/var/lib/canopy-port/pending.json")      # root-owned dir; survives a reboot
+    lock: Path = Path("/run/canopy-port.lock")
+    lock_timeout: float = 60.0
     run: Callable = subprocess.run
     now: Callable = time.time
     confirm_seconds: int = 180
@@ -11951,6 +11977,26 @@ def _sh(env, *argv):
 
 def current_port(env):
     return read_ui_port(env.ui_unit.read_text())
+
+
+@contextmanager
+def _locked(env):
+    """One change at a time: Keep, the undo timer and a second Apply never interleave."""
+    env.lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(env.lock, "a") as f:
+        deadline = time.monotonic() + env.lock_timeout
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise Fail("The box is busy with another port change; try again in a minute.")
+                time.sleep(0.1)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def _pending(env):
@@ -11982,9 +12028,17 @@ def _write_port(port, env, booting=False):
 
     booting: called from canopy-port-boot, which runs before streamer-ui/streamer-mdns start; they pick
     the new files up when they start, and waiting on them from here would hang the boot."""
-    new = {f: fn(f.read_text(), port) for f, fn in
-           ((env.ui_unit, set_ui_port), (env.mdns_unit, set_mdns_port), (env.avahi, set_avahi_port))}
-    for f, text in new.items():                      # every pattern matched before anything is written
+    _commit_port(_prepare_port(port, env), env, booting)
+
+
+def _prepare_port(port, env):
+    """New text for all three files; raises Fail before anything is written if a pattern is missing."""
+    return {f: fn(f.read_text(), port) for f, fn in
+            ((env.ui_unit, set_ui_port), (env.mdns_unit, set_mdns_port), (env.avahi, set_avahi_port))}
+
+
+def _commit_port(new, env, booting=False):
+    for f, text in new.items():
         _atomic_write(f, text)
     _sh(env, "systemctl", "daemon-reload")
     if booting:
@@ -12010,6 +12064,11 @@ def check(port_s, env):
 
 def apply(port_s, env):
     p = parse_port(port_s)
+    with _locked(env):
+        return _apply(p, env)
+
+
+def _apply(p, env):
     if _pending(env):
         raise Fail("A port change is waiting for Keep. Press Keep or wait for it to undo itself first.")
     old = current_port(env)
@@ -12020,20 +12079,34 @@ def apply(port_s, env):
         raise Fail(f"Port {p} is in use by {owner}.")
     env.pending.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write(env.pending, json.dumps({"old_port": old, "new_port": p, "since": env.now()}))
+    # arm the undo before anything changes; no safety timer, no change
+    _sh(env, "systemctl", "reset-failed", f"{ROLLBACK_UNIT}.timer", f"{ROLLBACK_UNIT}.service")
+    r = _sh(env, "systemd-run", f"--unit={ROLLBACK_UNIT}", "--collect", "--quiet",
+            f"--on-active={env.confirm_seconds + ROLLBACK_GRACE}s", SELF, "_revert")
+    if r.returncode != 0:
+        env.pending.unlink(missing_ok=True)
+        raise Fail("Couldn't start the safety timer that undoes the change, so nothing was changed. "
+                   "Try again in a minute.")
     try:
-        _write_port(p, env)
+        new = _prepare_port(p, env)
     except Exception:
+        _sh(env, "systemctl", "stop", f"{ROLLBACK_UNIT}.timer")
         env.pending.unlink(missing_ok=True)
         raise
+    # from here on a failure leaves pending.json + the timer in place, so the change is still undone
+    _commit_port(new, env)
     if _ufw_active(env):
         _sh(env, "ufw", "allow", f"{p}/tcp", "comment", "Canopy Audio web page")
-    _sh(env, "systemd-run", f"--unit={ROLLBACK_UNIT}", f"--on-active={env.confirm_seconds + ROLLBACK_GRACE}s",
-        SELF, "_revert")
     _restart_ui_soon(env)
     return {"ok": True, "port": p, "old_port": old, "seconds": env.confirm_seconds}
 
 
 def keep(env):
+    with _locked(env):
+        return _keep(env)
+
+
+def _keep(env):
     pend = _pending(env)
     if pend:
         _sh(env, "systemctl", "stop", f"{ROLLBACK_UNIT}.timer")
@@ -12044,6 +12117,11 @@ def keep(env):
 
 
 def revert(env, booting=False):
+    with _locked(env):
+        return _revert(env, booting)
+
+
+def _revert(env, booting=False):
     pend = _pending(env)
     if not pend:
         return {"ok": True, "port": current_port(env), "reverted": False}
@@ -12068,9 +12146,10 @@ def status(env):
 
 def boot(env):
     """At boot: a change nobody kept before the reboot is undone (its timer didn't survive)."""
-    if not _pending(env):
-        return {"ok": True, "reverted": False}
-    return revert(env, booting=True)
+    with _locked(env):
+        if not _pending(env):
+            return {"ok": True, "reverted": False}
+        return _revert(env, booting=True)
 
 
 ACTIONS = {"check": (check, 1), "apply": (apply, 1), "keep": (keep, 0), "status": (status, 0),
