@@ -2911,6 +2911,124 @@ def search(q, country="US", limit=40, session=None, servers=None):
         return out
     raise SearchUnavailable(f"station directory unreachable ({last})")
 STREAMER_EOF_RADIO_SEARCH_PY
+cat > /opt/streamer/updates.py <<'STREAMER_EOF_UPDATES_PY'
+#!/usr/bin/env python3
+"""Canopy Audio updates: version numbers and GitHub releases.
+
+Pure logic shared by the web page (System -> Updates) and the root helper /usr/local/sbin/canopy-update.
+Versions are MAJOR.MINOR.PATCH, and test builds are MAJOR.MINOR.PATCH-test.N, which sort before the
+finished release. A release is only usable when it carries both install-canopy.sh and its .sha256.
+"""
+import re
+from dataclasses import dataclass
+
+VERSION_RE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-test\.([0-9]+))?")
+API = "https://api.github.com"
+INSTALLER = "install-canopy.sh"
+CHECKSUM = INSTALLER + ".sha256"
+NOTES_MAX = 4000
+FINAL = 10 ** 9          # a finished release sorts after every -test.N of the same number
+
+
+class UpdateCheckError(Exception):
+    """GitHub couldn't answer usefully. kind: "unreachable", "not_found" or "incomplete"."""
+
+    def __init__(self, msg, kind="unreachable"):
+        super().__init__(msg)
+        self.kind = kind
+
+
+def parse_version(s):
+    s = s[1:] if isinstance(s, str) and s.startswith("v") else s
+    m = VERSION_RE.fullmatch(s) if isinstance(s, str) else None
+    if not m:
+        raise ValueError(f"not a Canopy version: {s!r}")
+    major, minor, patch, test = m.groups()
+    return int(major), int(minor), int(patch), int(test) if test is not None else FINAL
+
+
+def _key(s):
+    try:
+        return parse_version(s)
+    except ValueError:
+        return (0, 0, 0, 0)
+
+
+def is_newer(candidate, installed):
+    return parse_version(candidate) > _key(installed)
+
+
+@dataclass
+class Release:
+    version: str
+    tag: str
+    prerelease: bool
+    published: str
+    notes: str
+    installer_url: str
+    sha_url: str
+
+
+def _release(item):
+    """One GitHub API release dict -> Release, or None if it can't be installed."""
+    if not isinstance(item, dict) or item.get("draft"):
+        return None
+    tag = str(item.get("tag_name") or "")
+    try:
+        parse_version(tag)
+    except ValueError:
+        return None
+    urls = {a.get("name"): a.get("browser_download_url") for a in item.get("assets") or [] if isinstance(a, dict)}
+    if not urls.get(INSTALLER) or not urls.get(CHECKSUM):
+        return None
+    return Release(version=tag[1:] if tag.startswith("v") else tag, tag=tag, prerelease=bool(item.get("prerelease")),
+                   published=str(item.get("published_at") or ""), notes=str(item.get("body") or "")[:NOTES_MAX],
+                   installer_url=urls[INSTALLER], sha_url=urls[CHECKSUM])
+
+
+def releases_from_api(items):
+    return [r for r in (_release(i) for i in items or []) if r]
+
+
+def pick_update(releases, installed, channel):
+    ok = [r for r in releases if (channel == "test" or not r.prerelease) and is_newer(r.version, installed)]
+    return max(ok, key=lambda r: parse_version(r.version)) if ok else None
+
+
+def _get_json(url, version, session, timeout):
+    if session is None:
+        import requests as session
+    try:
+        r = session.get(url, headers={"User-Agent": f"CanopyAudio/{version}",
+                                      "Accept": "application/vnd.github+json"}, timeout=timeout)
+    except Exception as e:                     # requests' ConnectionError, Timeout, SSLError ...
+        raise UpdateCheckError(f"GitHub unreachable: {e.__class__.__name__}") from e
+    if str(r.headers.get("X-RateLimit-Remaining", "")) == "0":
+        raise UpdateCheckError("GitHub rate limit reached")
+    if r.status_code == 404:
+        raise UpdateCheckError("not found on GitHub", "not_found")
+    if r.status_code != 200:
+        raise UpdateCheckError(f"GitHub answered {r.status_code}")
+    try:
+        return r.json()
+    except ValueError as e:
+        raise UpdateCheckError("GitHub sent something that isn't JSON") from e
+
+
+def fetch_releases(repo, version, session=None, timeout=8.0):
+    items = _get_json(f"{API}/repos/{repo}/releases?per_page=20", version, session, timeout)
+    if not isinstance(items, list):
+        raise UpdateCheckError("GitHub sent an unexpected answer")
+    return releases_from_api(items)
+
+
+def find_release(repo, version, tag_version, session=None, timeout=15.0):
+    item = _get_json(f"{API}/repos/{repo}/releases/tags/v{tag_version}", version, session, timeout)
+    r = _release(item)
+    if r is None or r.version != tag_version:
+        raise UpdateCheckError("this release is missing its installer", "incomplete")
+    return r
+STREAMER_EOF_UPDATES_PY
 cat > /opt/streamer/airplay.py <<'STREAMER_EOF_AIRPLAY_PY'
 """Canopy Audio — AirPlay 2 receiver (shairport-sync + nqptp).
 
@@ -3493,13 +3611,14 @@ import requests
 
 from art import ArtCache
 import radio_search
+import updates
 from flask import (Flask, abort, flash, g, jsonify, redirect, render_template, request,
                    send_file, session, url_for)
 from urllib.parse import urljoin, urlparse
 from werkzeug.security import check_password_hash, generate_password_hash
 
 DATA = os.environ.get("STREAMER_DATA", "/var/lib/streamer")
-VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(-test\.[0-9]+)?")
+VERSION_RE = updates.VERSION_RE
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 

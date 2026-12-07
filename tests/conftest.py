@@ -109,3 +109,77 @@ def admin_client_with_version_text(ui_mod, tmp_path, monkeypatch):
         monkeypatch.setattr(ui_mod, "APP_VERSION", ui_mod.read_version(str(p)))
         return _Client(ui_mod, "admin", "adminpass1")
     return make
+
+
+# --------------------------------------------------------------------------- GitHub API fakes
+def api_release(version, prerelease=False, draft=False, body="notes", assets=("install-canopy.sh", "install-canopy.sh.sha256")):
+    base = f"https://github.com/dijon-tech/canopyaudio/releases/download/v{version}/"
+    return {"tag_name": f"v{version}", "draft": draft, "prerelease": prerelease,
+            "published_at": "2026-12-07T12:00:00Z", "body": body,
+            "assets": [{"name": a, "browser_download_url": base + a} for a in assets]}
+
+
+@pytest.fixture
+def api_items():
+    return [api_release("3.4.0"), api_release("3.4.1-test.1", prerelease=True), api_release("3.3.9")]
+
+
+@pytest.fixture
+def api_items_broken():
+    return [api_release("3.4.0"), api_release("3.4.1", draft=True),
+            api_release("3.4.2", assets=("install-canopy.sh",)), api_release("3.4.3", assets=()),
+            {**api_release("9.9.9"), "tag_name": "nightly"}]
+
+
+@pytest.fixture
+def api_items_huge_notes():
+    return [api_release("3.4.0", body="x" * 10000)]
+
+
+class FakeResponse:
+    def __init__(self, status=200, payload=None, headers=None, content=b""):
+        self.status_code, self._payload, self.headers, self.content = status, payload, headers or {}, content
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("no json")
+        return self._payload
+
+    def iter_content(self, chunk_size=65536):
+        for i in range(0, len(self.content), chunk_size):
+            yield self.content[i:i + chunk_size]
+
+    def close(self):
+        pass
+
+
+class FakeSession:
+    """Answers GETs from a {url: FakeResponse | Exception} table; records the last call."""
+
+    def __init__(self, routes):
+        self.routes, self.calls = routes, []
+        self.last_url = self.last_headers = None
+
+    def get(self, url, headers=None, timeout=None, stream=False, **kw):
+        self.last_url, self.last_headers = url, headers or {}
+        self.calls.append(url)
+        r = self.routes.get(url)
+        if r is None:
+            return FakeResponse(404, {"message": "Not Found"})
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+LIST_URL = "https://api.github.com/repos/dijon-tech/canopyaudio/releases?per_page=20"
+
+
+@pytest.fixture
+def fake_session_ok(api_items):
+    return FakeSession({LIST_URL: FakeResponse(200, api_items)})
+
+
+@pytest.fixture
+def fake_session_403_ratelimit():
+    return FakeSession({LIST_URL: FakeResponse(403, {"message": "API rate limit exceeded"},
+                                               {"X-RateLimit-Remaining": "0"})})
