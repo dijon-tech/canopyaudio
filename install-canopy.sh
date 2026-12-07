@@ -11742,8 +11742,15 @@ Runs as root through one sudoers rule that allows exactly:
 Internal (timers and boot only, not in sudoers): _revert, _boot.
 Prints one JSON line: {"ok": true, ...} or {"ok": false, "error": "..."}.
 """
+import json
+import os
 import re
 import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
 
 RESERVED = {3678: "Spotify (go-librespot)", 7000: "AirPlay", 8701: "the Canopy engine"}
 
@@ -11803,6 +11810,170 @@ def read_ui_port(text):
     if not m:
         raise Fail("Couldn't find the port in the web page service; re-run the installer.")
     return int(m.group(0).rsplit("=", 1)[1])
+
+
+# --------------------------------------------------------------------------- actions
+
+SELF = "/usr/local/sbin/canopy-port"
+ROLLBACK_UNIT = "canopy-port-rollback"
+ROLLBACK_GRACE = 5            # the timer fires a few seconds after the countdown the page shows
+
+
+@dataclass
+class Env:
+    ui_unit: Path = Path("/etc/systemd/system/streamer-ui.service")
+    mdns_unit: Path = Path("/etc/systemd/system/streamer-mdns.service")
+    avahi: Path = Path("/etc/avahi/services/canopy-audio.service")
+    pending: Path = Path("/var/lib/canopy-port/pending.json")      # root-owned dir; survives a reboot
+    run: Callable = subprocess.run
+    now: Callable = time.time
+    confirm_seconds: int = 180
+
+
+def _sh(env, *argv):
+    return env.run(list(argv), capture_output=True, text=True, timeout=60)
+
+
+def current_port(env):
+    return read_ui_port(env.ui_unit.read_text())
+
+
+def _pending(env):
+    try:
+        return json.loads(env.pending.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _atomic_write(path, text):
+    tmp = path.with_name(path.name + ".canopy-tmp")
+    tmp.write_text(text)
+    try:
+        os.chmod(tmp, path.stat().st_mode & 0o777)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def _ufw_active(env):
+    try:
+        return "Status: active" in (_sh(env, "ufw", "status").stdout or "")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _write_port(port, env):
+    """Point the web page, the .local announcer and the Bonjour record at <port>, then reload them."""
+    new = {f: fn(f.read_text(), port) for f, fn in
+           ((env.ui_unit, set_ui_port), (env.mdns_unit, set_mdns_port), (env.avahi, set_avahi_port))}
+    for f, text in new.items():                      # every pattern matched before anything is written
+        _atomic_write(f, text)
+    _sh(env, "systemctl", "daemon-reload")
+    _sh(env, "systemctl", "restart", "streamer-mdns")      # also rewrites the console login banner
+    _sh(env, "systemctl", "reload-or-restart", "avahi-daemon")
+
+
+def _restart_ui_soon(env):
+    """Restart the web page a moment from now, so the request that asked for it gets its answer first."""
+    _sh(env, "systemd-run", f"--unit=canopy-port-ui-{int(env.now())}", "--collect", "--quiet",
+        "--on-active=2s", "systemctl", "restart", "streamer-ui")
+
+
+def check(port_s, env):
+    p = parse_port(port_s)
+    if p == current_port(env):
+        return {"ok": True, "port": p, "current": True, "free": True, "owner": ""}
+    owner = port_owner(p, env.run)
+    return {"ok": True, "port": p, "current": False, "free": not owner, "owner": owner}
+
+
+def apply(port_s, env):
+    p = parse_port(port_s)
+    if _pending(env):
+        raise Fail("A port change is waiting for Keep. Press Keep or wait for it to undo itself first.")
+    old = current_port(env)
+    if p == old:
+        raise Fail(f"Already on port {p}.")
+    owner = port_owner(p, env.run)
+    if owner:
+        raise Fail(f"Port {p} is in use by {owner}.")
+    env.pending.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(env.pending, json.dumps({"old_port": old, "new_port": p, "since": env.now()}))
+    try:
+        _write_port(p, env)
+    except Exception:
+        env.pending.unlink(missing_ok=True)
+        raise
+    if _ufw_active(env):
+        _sh(env, "ufw", "allow", f"{p}/tcp", "comment", "Canopy Audio web page")
+    _sh(env, "systemd-run", f"--unit={ROLLBACK_UNIT}", f"--on-active={env.confirm_seconds + ROLLBACK_GRACE}s",
+        SELF, "_revert")
+    _restart_ui_soon(env)
+    return {"ok": True, "port": p, "old_port": old, "seconds": env.confirm_seconds}
+
+
+def keep(env):
+    pend = _pending(env)
+    if pend:
+        _sh(env, "systemctl", "stop", f"{ROLLBACK_UNIT}.timer")
+        if _ufw_active(env):
+            _sh(env, "ufw", "delete", "allow", f"{int(pend['old_port'])}/tcp")
+        env.pending.unlink(missing_ok=True)
+    return {"ok": True, "port": current_port(env)}
+
+
+def revert(env):
+    pend = _pending(env)
+    if not pend:
+        return {"ok": True, "port": current_port(env), "reverted": False}
+    old, new = int(pend["old_port"]), current_port(env)
+    _write_port(old, env)
+    if _ufw_active(env) and new != old:
+        _sh(env, "ufw", "delete", "allow", f"{new}/tcp")
+    env.pending.unlink(missing_ok=True)
+    _restart_ui_soon(env)
+    return {"ok": True, "port": old, "reverted": True}
+
+
+def status(env):
+    pend = _pending(env)
+    left = 0
+    if pend:
+        left = max(0, int(env.confirm_seconds - (env.now() - float(pend.get("since", 0)))))
+    return {"ok": True, "port": current_port(env), "pending": bool(pend),
+            "old_port": int(pend["old_port"]) if pend else None, "seconds_left": left}
+
+
+def boot(env):
+    """At boot: a change nobody kept before the reboot is undone (its timer didn't survive)."""
+    if not _pending(env):
+        return {"ok": True, "reverted": False}
+    return revert(env)
+
+
+ACTIONS = {"check": (check, 1), "apply": (apply, 1), "keep": (keep, 0), "status": (status, 0),
+           "_revert": (revert, 0), "_boot": (boot, 0)}
+
+
+def main(argv, env=None):
+    try:
+        if not argv or argv[0] not in ACTIONS or len(argv) - 1 != ACTIONS[argv[0]][1]:
+            raise Fail("usage: canopy-port check <port> | apply <port> | keep | status")
+        fn, _ = ACTIONS[argv[0]]
+        out = fn(*argv[1:], env or Env())
+    except Fail as e:
+        out = {"ok": False, "error": str(e)}
+    except Exception as e:                                   # never leave the page without an answer
+        out = {"ok": False, "error": f"port helper failed ({e.__class__.__name__}: {e})"[:300]}
+    print(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        print(json.dumps({"ok": False, "error": "canopy-port must run as root"}))
+        sys.exit(1)
+    sys.exit(main(sys.argv[1:]))
 CANOPY_PORT_EOF
 chmod 0755 /usr/local/sbin/canopy-port; chown root:root /usr/local/sbin/canopy-port
 install -d -m 0755 -o root -g root /var/lib/canopy-port
