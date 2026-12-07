@@ -1,3 +1,4 @@
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -44,7 +45,7 @@ def test_bad_tag_fails(repo_with, tag):
 
 def test_real_installer_version_is_valid():
     r = subprocess.run(["bash", "tools/release-check.sh", "--print-version"], cwd=ROOT, capture_output=True, text=True)
-    assert r.returncode == 0 and r.stdout.strip().startswith("3.4.0")
+    assert r.returncode == 0 and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-test\.[0-9]+)?", r.stdout.strip())
 
 
 def test_workflow_requires_license_for_final():

@@ -50,7 +50,7 @@ Good choices include an old office PC or laptop, or a used mini PC (Dell OptiPle
 
 ### Network
 
-- **The web page** uses one port: **80** by default, or one you choose.
+- **The web page** uses one port: **80** by default, or one you choose. You can change it later on **System → Theme**.
 - **AirPlay** uses 7000/tcp, 6101–6110/udp and 319–320/udp on the local network.
 - **The `.local` address** uses mDNS (UDP 5353).
 - **If ufw is active,** the installer opens these ports on the box itself. Nothing is opened on the router.
@@ -176,6 +176,7 @@ On **System → Theme**, an admin can change:
 
 - **Device name:** the header, the browser tab, and the Spotify and AirPlay speaker name.
 - **Web page address:** the friendly `.local` name.
+- **Web page port:** move the page to another port, e.g. from `:27` to plain port 80. The page moves to the new address, and you have 3 minutes to press **Keep**; if the new address doesn't work, the old port comes back by itself (also after a reboot). Every address the box shows (page footer, login screen, console and SSH login) follows the new port.
 - **Logo:** upload a PNG, JPG, WEBP or GIF up to 5 MB, or paste an image link.
 - **Colors:** four presets, or **Custom** with three hex codes.
 
