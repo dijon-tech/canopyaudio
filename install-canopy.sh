@@ -25,7 +25,7 @@ APP_DIR=/opt/streamer
 DATA_DIR=/var/lib/streamer
 MUSIC_DIR=/srv/music
 SVC_USER=streamer
-CANOPY_VERSION="3.4.0-test.2"
+CANOPY_VERSION="3.4.0-test.3"
 CANOPY_REPO="${CANOPY_REPO:-dijon-tech/canopyaudio}"
 
 log()  { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
@@ -2535,7 +2535,7 @@ class Engine:
             "settings": {k: cfg[k] for k in ("device_name", "boot_behavior", "silence_timeout",
                                              "silence_threshold", "startup_grace", "retry_minutes",
                                              "cooldown_seconds", "sink", "cast_grace_seconds",
-                                             "radio_art_lookup")},
+                                             "radio_art_lookup", "update_channel", "update_daily_check")},
             "events": list(EVENTS)[-15:][::-1],
             "cast": self.cast_status(now),
             "airplay": {"available": self.airplay.available(), "password_set": bool(self.airplay.password()),

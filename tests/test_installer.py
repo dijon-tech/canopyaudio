@@ -87,3 +87,12 @@ def test_version_written_late_just_before_restart():               # Important 1
 def test_readme_does_not_promise_usb_logo():
     readme = (INST.parent / "README.md").read_text()
     assert "the theme and logo, and every song" not in readme
+
+
+def test_engine_status_reports_update_settings(extracted):
+    """The web page reads the channel from the engine's /status "settings"; the switch is useless otherwise."""
+    import re
+    src = extracted["/opt/streamer/engine.py"].read_text()
+    m = re.search(r'"settings": \{k: cfg\[k\] for k in \(([^)]*)\)\}', src)
+    keys = re.findall(r'"([a-z_]+)"', m.group(1))
+    assert "update_channel" in keys and "update_daily_check" in keys
