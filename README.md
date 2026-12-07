@@ -225,12 +225,9 @@ To publish:
 1. Change `CANOPY_VERSION`.
    - Test builds use `X.Y.Z-test.N`, which sorts before `X.Y.Z`.
    - Optionally, add notes in `docs/releases/X.Y.Z.md`.
-2. Commit, then tag and push:
-   ```
-   git tag -a v3.4.1 -m "Canopy Audio 3.4.1"
-   git push origin main v3.4.1
-   ```
-3. GitHub Actions does the rest:
+2. Commit and push to `main`.
+3. On GitHub, open **Actions → release → Run workflow** (branch `main`). Pushing a tag like `v3.4.1` from git does the same thing.
+4. GitHub Actions does the rest:
    - It runs the checks and confirms the tag matches `CANOPY_VERSION`.
    - It publishes the release with `install-canopy.sh`, its `.sha256` and a USB zip.
    - A `-test.N` tag is marked **pre-release**, so only boxes with **Include test builds** see it.

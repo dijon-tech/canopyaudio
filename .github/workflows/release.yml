@@ -2,6 +2,9 @@ name: release
 on:
   push:
     tags: ['v*']
+  # Actions tab -> release -> "Run workflow" (on main): publishes the version in install-canopy.sh,
+  # creating its v-tag, so no git tag has to be pushed by hand.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -19,10 +22,15 @@ jobs:
       - name: Tag matches CANOPY_VERSION
         id: kind
         run: |
-          KIND=$(bash tools/release-check.sh "$GITHUB_REF_NAME")
           VER=$(bash tools/release-check.sh --print-version)
-          echo "kind=$KIND" >> "$GITHUB_OUTPUT"
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [ "$GITHUB_REF" = refs/heads/main ] || { echo "Run the release from the main branch"; exit 1; }
+            TAG="v$VER"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          KIND=$(bash tools/release-check.sh "$TAG")
+          { echo "tag=$TAG"; echo "kind=$KIND"; echo "version=$VER"; } >> "$GITHUB_OUTPUT"
 
       - name: Finished releases need a LICENSE
         if: steps.kind.outputs.kind == 'release'
@@ -51,8 +59,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           V: ${{ steps.kind.outputs.version }}
           KIND: ${{ steps.kind.outputs.kind }}
+          TAG: ${{ steps.kind.outputs.tag }}
         run: |
-          args=(--title "Canopy Audio $V")
-          if [ -f "docs/releases/$V.md" ]; then args+=(--notes-file "docs/releases/$V.md"); else args+=(--notes-from-tag); fi
+          args=(--title "Canopy Audio $V" --target "$GITHUB_SHA")
+          if [ -f "docs/releases/$V.md" ]; then args+=(--notes-file "docs/releases/$V.md")
+          elif [ -f "docs/releases/${V%%-test.*}.md" ]; then args+=(--notes-file "docs/releases/${V%%-test.*}.md")
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then args+=(--notes-from-tag)
+          else args+=(--notes "Canopy Audio $V"); fi
           [ "$KIND" = prerelease ] && args+=(--prerelease)
-          gh release create "$GITHUB_REF_NAME" dist/* "${args[@]}"
+          gh release create "$TAG" dist/* "${args[@]}"

@@ -91,3 +91,11 @@ def test_usb_zip_leaves_out_empty_music_folder(tmp_path):
 @pytest.mark.skipif(shutil.which("zip") is None, reason="zip not installed")
 def test_usb_zip_includes_music_when_songs_exist(tmp_path):
     assert "Music Offline/a.mp3" in _build_zip(tmp_path, with_song=True)
+
+
+def test_release_can_be_started_from_the_actions_tab():
+    wf = (ROOT / ".github/workflows/release.yml").read_text()
+    assert "workflow_dispatch:" in wf
+    assert '--target "$GITHUB_SHA"' in wf                    # gh creates the tag at this commit
+    assert "refs/heads/main" in wf                           # button only publishes from main
+    assert 'docs/releases/${V%%-test.*}.md' in wf            # test builds reuse the X.Y.Z notes
