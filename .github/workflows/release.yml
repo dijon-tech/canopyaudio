@@ -2,8 +2,8 @@ name: release
 on:
   push:
     tags: ['v*']
-  # Actions tab -> release -> "Run workflow" (on main): publishes the version in install-canopy.sh,
-  # creating its v-tag, so no git tag has to be pushed by hand.
+  # Actions tab -> release -> "Run workflow": publishes the version in install-canopy.sh, creating its
+  # v-tag, so no git tag has to be pushed by hand. Finished releases from main; test builds from any branch.
   workflow_dispatch:
 
 permissions:
@@ -17,14 +17,18 @@ jobs:
     needs: checks
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Tag matches CANOPY_VERSION
         id: kind
         run: |
           VER=$(bash tools/release-check.sh --print-version)
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            [ "$GITHUB_REF" = refs/heads/main ] || { echo "Run the release from the main branch"; exit 1; }
+            # test builds (X.Y.Z-test.N) may run from any branch; finished releases only from main
+            case "$VER" in
+              *-test.*) ;;
+              *) [ "$GITHUB_REF" = refs/heads/main ] || { echo "Run finished releases from the main branch"; exit 1; } ;;
+            esac
             TAG="v$VER"
           else
             TAG="$GITHUB_REF_NAME"
