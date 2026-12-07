@@ -1,1 +1,8 @@
 .superpowers/
+dist/
+__pycache__/
+*.pyc
+.pytest_cache/
+config.json
+*cookies*.txt
+.env

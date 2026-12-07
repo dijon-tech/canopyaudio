@@ -1,0 +1,9 @@
+Offline music credits
+=====================
+
+Songs in this folder are copied to the music box as the always-shuffled offline fallback.
+Only add music you have the right to share, and list each file here:
+
+  <file name> — <artist> — <title> — <source URL> — <license>
+
+(No songs are included yet.)

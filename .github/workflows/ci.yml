@@ -1,0 +1,25 @@
+name: ci
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install test tools
+        run: |
+          pip install flask requests waitress pillow mutagen pytest
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+      - name: Installer syntax
+        run: bash -n install-canopy.sh
+      - name: ShellCheck (errors only)
+        run: shellcheck -S error install-canopy.sh
+      - name: Tests
+        run: pytest -q
