@@ -100,3 +100,33 @@ def test_release_can_be_started_from_the_actions_tab():
     assert '--target "$GITHUB_SHA"' in wf                    # gh creates the tag at this commit
     assert "refs/heads/main" in wf                           # button only publishes from main
     assert 'docs/releases/${V%%-test.*}.md' in wf            # test builds reuse the X.Y.Z notes
+
+
+# --------------------------------------------------------------------------- Run workflow from a branch (test builds only)
+def _tag_step(repo, ref, event="workflow_dispatch"):
+    wf = (ROOT / ".github/workflows/release.yml").read_text()
+    script = wf.split("- name: Tag matches CANOPY_VERSION")[1].split("run: |")[1].split("- name:")[0]
+    script = "\n".join(l[10:] if l.startswith(" " * 10) else l for l in script.splitlines())
+    out = repo / "gh_output"
+    out.write_text("")
+    r = subprocess.run(["bash", "-e", "-c", script], cwd=repo, capture_output=True, text=True,
+                       env={"PATH": "/usr/bin:/bin", "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref,
+                            "GITHUB_REF_NAME": ref.rsplit("/", 1)[-1], "GITHUB_OUTPUT": str(out)})
+    return r, out.read_text()
+
+
+def test_test_build_can_run_from_a_branch(repo_with):
+    r, out = _tag_step(repo_with("3.4.1-test.1"), "refs/heads/feature/3.4.1-web-port")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "tag=v3.4.1-test.1" in out and "kind=prerelease" in out
+
+
+def test_finished_release_still_needs_main(repo_with):
+    r, out = _tag_step(repo_with("3.4.1"), "refs/heads/feature/3.4.1-web-port")
+    assert r.returncode == 1 and "main" in r.stdout
+    assert "tag=" not in out
+
+
+def test_finished_release_from_main(repo_with):
+    r, out = _tag_step(repo_with("3.4.1"), "refs/heads/main")
+    assert r.returncode == 0 and "kind=release" in out
