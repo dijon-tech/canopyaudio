@@ -1,0 +1,55 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag matches CANOPY_VERSION
+        id: kind
+        run: |
+          KIND=$(bash tools/release-check.sh "$GITHUB_REF_NAME")
+          VER=$(bash tools/release-check.sh --print-version)
+          echo "kind=$KIND" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Finished releases need a LICENSE
+        if: steps.kind.outputs.kind == 'release'
+        run: test -s LICENSE || { echo "Add a LICENSE before publishing a finished release"; exit 1; }
+
+      - name: Build release files
+        env:
+          V: ${{ steps.kind.outputs.version }}
+        run: |
+          mkdir -p dist/usb
+          cp install-canopy.sh dist/
+          (cd dist && sha256sum install-canopy.sh > install-canopy.sh.sha256)
+          cp install-canopy.sh README.md canopy-audio-logo.svg canopy-audio-logo-light.svg canopy-mark.svg dist/usb/
+          [ -f LICENSE ] && cp LICENSE dist/usb/ || true
+          [ -f THIRD-PARTY.md ] && cp THIRD-PARTY.md dist/usb/ || true
+          cp -r "Music Offline" dist/usb/
+          (cd dist/usb && zip -qr "../canopy-audio-${V}-usb.zip" .)
+          rm -rf dist/usb
+          ls -l dist
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.kind.outputs.version }}
+          KIND: ${{ steps.kind.outputs.kind }}
+        run: |
+          args=(--title "Canopy Audio $V")
+          if [ -f "docs/releases/$V.md" ]; then args+=(--notes-file "docs/releases/$V.md"); else args+=(--notes-from-tag); fi
+          [ "$KIND" = prerelease ] && args+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" dist/* "${args[@]}"
