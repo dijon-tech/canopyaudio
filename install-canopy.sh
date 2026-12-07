@@ -11170,6 +11170,302 @@ if __name__ == "__main__":
     main()
 CANOPY_NET_EOF
 chmod 0755 /usr/local/sbin/canopy-net; chown root:root /usr/local/sbin/canopy-net
+cat > /usr/local/sbin/canopy-update <<'CANOPY_UPDATE_EOF'
+#!/usr/bin/env python3
+"""canopy-update — the only way the Canopy Audio web page installs an update.
+
+Runs as root through one sudoers rule that allows exactly:
+    canopy-update apply <version>     download, verify and start installing that GitHub release
+    canopy-update status              report progress (JSON)
+It never takes a URL or a file from its caller: it looks the version up on GitHub itself, checks the
+checksum and the version inside the file, then runs the installer detached with systemd-run so the
+update survives the web page restarting. Prints one JSON line.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+sys.path.insert(0, "/opt/streamer")
+import updates  # noqa: E402
+
+SELF = "/usr/local/sbin/canopy-update"
+MIN_FREE = 200 * 1024 * 1024
+MAX_DOWNLOAD = 50 * 1024 * 1024
+NO_MUSIC = "/var/lib/canopy-update/no-music-folder"      # never exists: the installer skips its music mirror
+DEFAULT_REPO = "dijon-tech/canopyaudio"
+ACTIVE = ("downloading", "verifying", "installing")
+FILE_VERSION = re.compile(rb'^CANOPY_VERSION="([^"\n]*)"$', re.M)
+
+E_VERSION = "that isn't a valid version"
+E_RUNNING = "an update is already running"
+E_TESTS_OFF = "test builds are off on this box"
+E_MISSING = "this release is missing its installer"
+E_CHECKSUM = "download didn't match its checksum"
+E_DISK = "not enough disk space for the update"
+E_NET = "couldn't reach GitHub — try again"
+E_INTERRUPTED = "update was interrupted, try again"
+
+
+def _unit_active(prefix):
+    try:
+        r = subprocess.run(["systemctl", "list-units", "--plain", "--no-legend", "--state=active", prefix + "*"],
+                           capture_output=True, text=True, timeout=15)
+        return bool(r.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+@dataclass
+class Env:
+    work: Path = Path("/var/lib/canopy-update")
+    status_file: Path = Path("/var/lib/streamer/update-status.json")
+    lock: Path = Path("/run/canopy-update.lock")
+    version_file: Path = Path("/opt/streamer/VERSION")
+    repo_file: Path = Path("/opt/streamer/REPO")
+    config_file: Path = Path("/var/lib/streamer/config.json")
+    log: Path = Path("/var/log/canopy-update.log")
+    session: object = None
+    run: Callable = subprocess.run
+    free_bytes: Callable = field(default=lambda p: shutil.disk_usage(p).free)
+    unit_active: Callable = _unit_active
+    svc_user: str = "streamer"
+
+
+class Fail(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- small helpers
+def _read(path, default=""):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return default
+
+
+def installed_version(env):
+    v = _read(env.version_file, "unknown")
+    return v if updates.VERSION_RE.fullmatch(v) else "unknown"
+
+
+def repo(env):
+    r = _read(env.repo_file)
+    return r if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", r) else DEFAULT_REPO
+
+
+def channel(env):
+    try:
+        c = json.loads(Path(env.config_file).read_text()).get("update_channel")
+    except (OSError, ValueError, AttributeError):
+        c = None
+    return "test" if c == "test" else "stable"
+
+
+def read_status(env):
+    try:
+        s = json.loads(Path(env.status_file).read_text())
+        return s if isinstance(s, dict) and s.get("state") else {"state": "idle"}
+    except (OSError, ValueError):
+        return {"state": "idle"}
+
+
+def write_status(env, state, **kw):
+    s = {"state": state, "ts": int(time.time()), **kw}
+    p = Path(env.status_file)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(s))
+    os.chmod(tmp, 0o644)
+    if env.svc_user:
+        try:
+            shutil.chown(tmp, env.svc_user, env.svc_user)
+        except (LookupError, OSError):
+            pass
+    os.replace(tmp, p)
+    return s
+
+
+def log_line(env, msg):
+    try:
+        with open(env.log, "a") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass
+
+
+def log_tail(env, n=20):
+    try:
+        return Path(env.log).read_text(errors="replace").splitlines()[-n:]
+    except OSError:
+        return []
+
+
+def lock_is_free(env):
+    try:
+        with open(env.lock, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+
+
+def _download(env, url, dest):
+    s = env.session
+    if s is None:
+        import requests as s
+    try:
+        r = s.get(url, headers={"User-Agent": "CanopyAudio-updater"}, timeout=60, stream=True)
+        if r.status_code != 200:
+            raise Fail(E_NET)
+        size = 0
+        with open(dest, "wb") as f:
+            for chunk in r.iter_content(65536):
+                size += len(chunk)
+                if size > MAX_DOWNLOAD:
+                    raise Fail(E_MISSING)
+                f.write(chunk)
+    except Fail:
+        raise
+    except Exception as e:
+        raise Fail(E_NET) from e
+
+
+# --------------------------------------------------------------------------- actions
+def apply(version, env):
+    if not updates.VERSION_RE.fullmatch(version or ""):
+        raise Fail(E_VERSION)
+    installed = installed_version(env)
+    if not updates.is_newer(version, installed):
+        raise Fail(f"already on {installed} — nothing newer to install")
+    lockf = open(env.lock, "a")
+    try:
+        try:
+            fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Fail(E_RUNNING)
+        if read_status(env).get("state") == "installing" and env.unit_active("canopy-update-"):
+            raise Fail(E_RUNNING)
+        return _apply_locked(version, installed, env)
+    finally:
+        lockf.close()
+
+
+def _apply_locked(version, installed, env):
+    rp = repo(env)
+    try:
+        rel = updates.find_release(rp, installed, version, env.session)
+    except updates.UpdateCheckError as e:
+        raise Fail(E_MISSING if e.kind == "incomplete" else
+                   f"couldn't find {version} on GitHub" if e.kind == "not_found" else E_NET)
+    prefix = f"https://github.com/{rp}/releases/download/{rel.tag}/"
+    if not (rel.installer_url.startswith(prefix) and rel.sha_url.startswith(prefix)):
+        raise Fail(E_MISSING)
+    if rel.prerelease and channel(env) != "test":
+        raise Fail(E_TESTS_OFF)
+    work = Path(env.work)
+    work.mkdir(parents=True, exist_ok=True)
+    if env.free_bytes(str(work)) < MIN_FREE:
+        raise Fail(E_DISK)
+
+    log_line(env, f"== update {installed} -> {version} ({rp})")
+    write_status(env, "downloading", version=version)
+    try:
+        for p in work.iterdir():
+            if p.is_file() and not p.name.startswith("installer-"):
+                p.unlink()
+        inst, sha = work / updates.INSTALLER, work / updates.CHECKSUM
+        _download(env, rel.installer_url, inst)
+        _download(env, rel.sha_url, sha)
+
+        write_status(env, "verifying", version=version)
+        want = (sha.read_text(errors="replace").split() or [""])[0].lower()
+        if hashlib.sha256(inst.read_bytes()).hexdigest() != want:
+            raise Fail(E_CHECKSUM)
+        m = FILE_VERSION.search(inst.read_bytes())
+        got = m.group(1).decode(errors="replace") if m else "an unknown version"
+        if got != version:
+            raise Fail(f"the downloaded installer is for {got}, not {version}")
+        if env.run(["bash", "-n", str(inst)], capture_output=True, timeout=60).returncode != 0:
+            raise Fail(E_CHECKSUM)
+        os.chmod(inst, 0o644)
+
+        cur = work / "installer-current.sh"
+        if cur.exists():
+            shutil.copy2(cur, work / "installer-previous.sh")
+
+        script = (f"bash {shlex.quote(str(inst))} && {SELF} _finish ok || {SELF} _finish fail")
+        argv = ["systemd-run", f"--unit=canopy-update-{int(time.time())}", "--collect", "--quiet",
+                f"--property=StandardOutput=append:{env.log}", f"--property=StandardError=append:{env.log}",
+                "--setenv=ASSUME_YES=1", "--setenv=CANOPY_UPDATE=1", f"--setenv=MUSIC_SRC={NO_MUSIC}",
+                "/bin/bash", "-c", script]
+        if env.run(argv, capture_output=True, timeout=60).returncode != 0:
+            raise Fail("couldn't start the installer")
+    except Fail as e:
+        write_status(env, "failed", version=version, error=str(e), log_tail=log_tail(env))
+        log_line(env, f"!! {e}")
+        raise
+    write_status(env, "installing", version=version)
+    log_line(env, f"installer started for {version}")
+    return {"ok": True, "status": "installing", "version": version}
+
+
+def status(env):
+    s = read_status(env)
+    st = s.get("state")
+    if (st == "installing" and not env.unit_active("canopy-update-")) or \
+            (st in ("downloading", "verifying") and lock_is_free(env)):
+        s = write_status(env, "failed", version=s.get("version", ""), error=E_INTERRUPTED, log_tail=log_tail(env))
+    return {"ok": True, **s}
+
+
+def finish(result, env):
+    s = read_status(env)
+    v = s.get("version", "")
+    if result == "ok":
+        log_line(env, f"== update to {v} finished")
+        return write_status(env, "done", version=v)
+    tail = log_tail(env)
+    log_line(env, f"!! installer for {v} stopped with an error")
+    return write_status(env, "failed", version=v, error="the installer stopped with an error", log_tail=tail)
+
+
+def main(argv, env=None):
+    env = env or Env()
+    try:
+        if argv[:1] == ["status"] and len(argv) == 1:
+            out = status(env)
+        elif argv[:1] == ["apply"] and len(argv) == 2:
+            out = apply(argv[1], env)
+        elif argv[:1] == ["_finish"] and len(argv) == 2 and argv[1] in ("ok", "fail") and not os.environ.get("SUDO_USER"):
+            out = {"ok": True, **finish(argv[1], env)}
+        else:
+            raise Fail("usage: canopy-update apply <version> | status")
+    except Fail as e:
+        out = {"ok": False, "error": str(e)}
+    print(json.dumps(out))
+    return 0 if out.get("ok") else 1
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        print(json.dumps({"ok": False, "error": "canopy-update must run as root"}))
+        sys.exit(1)
+    sys.exit(main(sys.argv[1:]))
+CANOPY_UPDATE_EOF
+chmod 0755 /usr/local/sbin/canopy-update; chown root:root /usr/local/sbin/canopy-update
+install -d -m 0755 -o root -g root /var/lib/canopy-update
 cat > /usr/local/sbin/canopy-nm-takeover <<'CANOPY_TAKEOVER_EOF'
 #!/bin/bash
 # canopy-nm-takeover — hand this computer's network to NetworkManager so the Canopy Audio web page can manage it
@@ -11315,6 +11611,13 @@ else
     warn "sudo rule for the network page failed validation — the Network page will be read-only"
 fi
 rm -f /tmp/canopy-net.sudoers
+printf 'Defaults:%s !requiretty, !syslog\n%s ALL=(root) NOPASSWD: /usr/local/sbin/canopy-update apply *, /usr/local/sbin/canopy-update status\n' "$SVC_USER" "$SVC_USER" > /tmp/canopy-update.sudoers
+if visudo -cf /tmp/canopy-update.sudoers >/dev/null; then
+    install -m 0440 -o root -g root /tmp/canopy-update.sudoers /etc/sudoers.d/canopy-update
+else
+    warn "sudo rule for updates failed validation — System -> Updates can check but not install"
+fi
+rm -f /tmp/canopy-update.sudoers
 
 # advertise the web page as a service too (shows up in network/Bonjour browser apps)
 mkdir -p /etc/avahi/services

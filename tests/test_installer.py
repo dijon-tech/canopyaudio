@@ -33,3 +33,44 @@ def test_engine_version_comes_from_version_file(extracted):
     src = extracted["/opt/streamer/engine.py"].read_text()
     assert 'VERSION = "3.3.0"' not in src
     assert "/opt/streamer/VERSION" in src
+
+
+def _music_block():
+    s = INST.read_text()
+    start = s.index('MUSIC_SRC="${MUSIC_SRC:-')
+    end = s.index('chown -R "$SVC_USER:$SVC_USER" "$MUSIC_DIR"', start)
+    return s[start:end]
+
+
+def test_update_never_mirrors_music(tmp_path):
+    import subprocess
+    src = tmp_path / "usb"
+    (src / "Music Offline").mkdir(parents=True)
+    (src / "Music Offline" / "a.mp3").write_bytes(b"x")
+    off = tmp_path / "srv" / "offline"
+    (off / "Uploaded").mkdir(parents=True)
+    (off / "old.mp3").write_bytes(b"o")
+    (off / "Uploaded" / "u.mp3").write_bytes(b"u")
+    marker = tmp_path / "rsync-called"
+    script = (f'set -euo pipefail\nlog(){{ :; }}\nwarn(){{ :; }}\nrsync(){{ touch "{marker}"; }}\n'
+              f'SRC_DIR="{src}"\nMUSIC_DIR="{tmp_path / "srv"}"\nAPP_DIR=/nonexistent\n' + _music_block())
+    r = subprocess.run(["bash", "-c", script], env={"MUSIC_SRC": "/var/lib/canopy-update/no-music-folder",
+                                                    "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert (off / "old.mp3").exists() and (off / "Uploaded" / "u.mp3").exists()
+    assert not marker.exists()
+
+
+def test_usb_install_still_mirrors(tmp_path):
+    """Control: with no MUSIC_SRC override and a Music Offline folder present, the mirror runs."""
+    import subprocess
+    src = tmp_path / "usb"
+    (src / "Music Offline").mkdir(parents=True)
+    (src / "Music Offline" / "a.mp3").write_bytes(b"x")
+    marker = tmp_path / "rsync-called"
+    script = (f'set -euo pipefail\nlog(){{ :; }}\nwarn(){{ :; }}\nrsync(){{ touch "{marker}"; }}\n'
+              f'SRC_DIR="{src}"\nMUSIC_DIR="{tmp_path / "srv"}"\nAPP_DIR=/nonexistent\n'
+              + _music_block().replace('"$APP_DIR/venv/bin/python"', "true"))
+    r = subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert marker.exists()
