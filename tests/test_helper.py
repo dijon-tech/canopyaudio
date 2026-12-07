@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -55,7 +56,7 @@ def make_env(H, tmp_path, installed="3.4.0", channel="stable", release=None, bod
     return H.Env(work=tmp_path / "work", status_file=tmp_path / "update-status.json", lock=tmp_path / "lock",
                  version_file=tmp_path / "VERSION", repo_file=tmp_path / "REPO", config_file=tmp_path / "config.json",
                  log=tmp_path / "update.log", session=FakeSession(r), run=Run(), free_bytes=lambda p: free,
-                 unit_active=lambda prefix: unit, svc_user=None)
+                 unit_active=lambda prefix: unit)
 
 
 def call(H, argv, env, capsys):
@@ -199,3 +200,106 @@ def test_finish_refused_via_sudo(H, env_good, monkeypatch, capsys):
 def test_sudoers_line_in_installer():
     assert ("NOPASSWD: /usr/local/sbin/canopy-update apply *, /usr/local/sbin/canopy-update status"
             in (ROOT / "install-canopy.sh").read_text())
+
+
+# --------------------------------------------------------------------------- final-review fixes
+def test_status_lives_in_root_owned_dir(H):                       # Critical 1
+    e = H.Env()
+    assert e.status_file.parent == e.work == Path("/var/lib/canopy-update")
+
+
+def test_write_status_never_follows_a_symlink(H, env_good, tmp_path):   # Critical 1
+    target = tmp_path / "victim"
+    target.write_text("precious")
+    Path(str(env_good.status_file) + ".tmp").symlink_to(target)
+    H.write_status(env_good, "downloading", version="3.4.1")
+    assert target.read_text() == "precious"
+    assert json.loads(env_good.status_file.read_text())["state"] == "downloading"
+
+
+def test_read_status_ignores_non_regular_file(H, env_good):
+    import os
+    os.mkfifo(env_good.status_file)
+    assert H.read_status(env_good) == {"state": "idle"}
+
+
+def test_helper_runs_without_requests(extracted):                  # Critical 2
+    helper = extracted["/usr/local/sbin/canopy-update"]
+    app = helper.parents[3] / "opt" / "streamer"
+    code = (f"import sys; sys.path.insert(0, {str(app)!r}); import runpy; "
+            f"m = runpy.run_path({str(helper)!r}); "
+            "assert isinstance(m['Env']().session, m['UrllibSession']); "
+            "assert 'requests' not in sys.modules; print('ok')")
+    r = subprocess.run([sys.executable, "-I", "-S", "-c", code], capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.strip() == "ok", r.stderr
+
+
+def test_urllib_session_against_local_server(H):
+    import http.server
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/ok":
+                body = b'{"a": 1}'
+                self.send_response(200)
+                self.send_header("X-Test", "yes")
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+    s = H.UrllibSession()
+    r = s.get(base + "/ok", headers={"User-Agent": "t"}, timeout=5)
+    assert r.status_code == 200 and r.json() == {"a": 1} and r.headers.get("X-Test") == "yes"
+    assert b"".join(s.get(base + "/ok", timeout=5, stream=True).iter_content(2)) == b'{"a": 1}'
+    assert s.get(base + "/missing", timeout=5).status_code == 404
+    srv.shutdown()
+
+
+def test_retry_same_version_after_failure(H, tmp_path, capsys):   # Important 1
+    env = make_env(H, tmp_path, installed="3.4.1", release=("3.4.1", False))
+    env.status_file.write_text(json.dumps({"state": "failed", "version": "3.4.1", "error": "x"}))
+    assert call(H, ["apply", "3.4.1"], env, capsys)[1]["ok"] is True
+
+
+def test_same_version_still_refused_when_last_update_succeeded(H, tmp_path, capsys):
+    env = make_env(H, tmp_path, installed="3.4.1", release=("3.4.1", False))
+    env.status_file.write_text(json.dumps({"state": "done", "version": "3.4.1"}))
+    assert call(H, ["apply", "3.4.1"], env, capsys)[1]["error"] == "already on 3.4.1 — nothing newer to install"
+
+
+def test_instant_installer_failure_is_not_overwritten(H, env_good, capsys, monkeypatch):   # Important 2
+    monkeypatch.delenv("SUDO_USER", raising=False)
+    real = env_good.run
+
+    def run(argv, **kw):
+        r = real(argv, **kw)
+        if argv[0] == "systemd-run":
+            H.finish("fail", env_good)          # installer died before systemd-run even returned
+        return r
+    env_good.run = run
+    call(H, ["apply", "3.4.1"], env_good, capsys)
+    assert status(env_good)["state"] == "failed"
+
+
+def test_update_keeps_custom_repo(H, tmp_path, capsys):            # Important 3
+    env = make_env(H, tmp_path)
+    env.repo_file.write_text("someone/fork\n")
+    tag = "https://api.github.com/repos/someone/fork/releases/tags/v3.4.1"
+    dl = "https://github.com/someone/fork/releases/download/v3.4.1/"
+    data = installer_bytes("3.4.1")
+    item = api_release("3.4.1")
+    for a in item["assets"]:
+        a["browser_download_url"] = dl + a["name"]
+    env.session = FakeSession({tag: FakeResponse(200, item), dl + "install-canopy.sh": FakeResponse(200, content=data),
+                               dl + "install-canopy.sh.sha256": FakeResponse(200, content=(hashlib.sha256(data).hexdigest() + "  x\n").encode())})
+    assert call(H, ["apply", "3.4.1"], env, capsys)[1]["ok"] is True
+    assert "--setenv=CANOPY_REPO=someone/fork" in env.run.calls[-1]

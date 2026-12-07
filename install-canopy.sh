@@ -4901,8 +4901,6 @@ if __name__ == "__main__":
     start_daily_check()
     serve(app, host=os.environ.get("STREAMER_UI_HOST", "0.0.0.0"), port=UI_PORT, threads=8)
 STREAMER_EOF_UI_PY
-printf '%s\n' "$CANOPY_VERSION" > "$APP_DIR/VERSION"
-printf '%s\n' "$CANOPY_REPO" > "$APP_DIR/REPO"
 
 cat > /opt/streamer/templates/_macros.html <<'STREAMER_EOF_MACROS_HTML'
 {% macro tabs(items, active, id, mode='link') -%}
@@ -11410,9 +11408,12 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -11438,6 +11439,34 @@ E_NET = "couldn't reach GitHub — try again"
 E_INTERRUPTED = "update was interrupted, try again"
 
 
+class _UrlResponse:
+    def __init__(self, status, headers, fp):
+        self.status_code, self.headers, self._fp = status, headers, fp
+
+    def json(self):
+        return json.loads(self._fp.read().decode("utf-8"))
+
+    def iter_content(self, chunk_size=65536):
+        while True:
+            chunk = self._fp.read(chunk_size)
+            if not chunk:
+                return
+            yield chunk
+
+
+class UrllibSession:
+    """The small part of requests' API that updates.py and the downloads use, on the standard library only.
+    The helper runs as root under the system python3, which doesn't have requests (that lives in the venv)."""
+
+    def get(self, url, headers=None, timeout=15, stream=False, **kw):
+        req = urllib.request.Request(url, headers=headers or {})
+        try:
+            r = urllib.request.urlopen(req, timeout=timeout)
+            return _UrlResponse(r.status, r.headers, r)
+        except urllib.error.HTTPError as e:
+            return _UrlResponse(e.code, e.headers, e)
+
+
 def _unit_active(prefix):
     try:
         r = subprocess.run(["systemctl", "list-units", "--plain", "--no-legend", "--state=active", prefix + "*"],
@@ -11450,17 +11479,16 @@ def _unit_active(prefix):
 @dataclass
 class Env:
     work: Path = Path("/var/lib/canopy-update")
-    status_file: Path = Path("/var/lib/streamer/update-status.json")
+    status_file: Path = Path("/var/lib/canopy-update/status.json")      # root-owned dir: never one streamer can write
     lock: Path = Path("/run/canopy-update.lock")
     version_file: Path = Path("/opt/streamer/VERSION")
     repo_file: Path = Path("/opt/streamer/REPO")
     config_file: Path = Path("/var/lib/streamer/config.json")
     log: Path = Path("/var/log/canopy-update.log")
-    session: object = None
+    session: object = field(default_factory=UrllibSession)
     run: Callable = subprocess.run
     free_bytes: Callable = field(default=lambda p: shutil.disk_usage(p).free)
     unit_active: Callable = _unit_active
-    svc_user: str = "streamer"
 
 
 class Fail(Exception):
@@ -11495,24 +11523,34 @@ def channel(env):
 
 def read_status(env):
     try:
-        s = json.loads(Path(env.status_file).read_text())
+        fd = os.open(env.status_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return {"state": "idle"}
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return {"state": "idle"}
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            s = json.loads(f.read(65536).decode("utf-8", "replace"))
         return s if isinstance(s, dict) and s.get("state") else {"state": "idle"}
     except (OSError, ValueError):
         return {"state": "idle"}
+    finally:
+        os.close(fd)
 
 
 def write_status(env, state, **kw):
     s = {"state": state, "ts": int(time.time()), **kw}
     p = Path(env.status_file)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(s))
-    os.chmod(tmp, 0o644)
-    if env.svc_user:
-        try:
-            shutil.chown(tmp, env.svc_user, env.svc_user)
-        except (LookupError, OSError):
-            pass
+    tmp = str(p) + ".tmp"
+    try:
+        os.unlink(tmp)                    # a leftover (or planted symlink) is removed, never written through
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        os.fchmod(f.fileno(), 0o644)
+        f.write(json.dumps(s))
     os.replace(tmp, p)
     return s
 
@@ -11544,9 +11582,7 @@ def lock_is_free(env):
 
 
 def _download(env, url, dest):
-    s = env.session
-    if s is None:
-        import requests as s
+    s = env.session or UrllibSession()
     try:
         r = s.get(url, headers={"User-Agent": "CanopyAudio-updater"}, timeout=60, stream=True)
         if r.status_code != 200:
@@ -11569,7 +11605,11 @@ def apply(version, env):
     if not updates.VERSION_RE.fullmatch(version or ""):
         raise Fail(E_VERSION)
     installed = installed_version(env)
-    if not updates.is_newer(version, installed):
+    last = read_status(env)
+    retry = (version == installed and last.get("version") == version and
+             (last.get("state") == "failed" or
+              (last.get("state") == "installing" and not env.unit_active("canopy-update-"))))
+    if not (updates.is_newer(version, installed) or retry):
         raise Fail(f"already on {installed} — nothing newer to install")
     lockf = open(env.lock, "a")
     try:
@@ -11631,14 +11671,16 @@ def _apply_locked(version, installed, env):
         argv = ["systemd-run", f"--unit=canopy-update-{int(time.time())}", "--collect", "--quiet",
                 f"--property=StandardOutput=append:{env.log}", f"--property=StandardError=append:{env.log}",
                 "--setenv=ASSUME_YES=1", "--setenv=CANOPY_UPDATE=1", f"--setenv=MUSIC_SRC={NO_MUSIC}",
+                f"--setenv=CANOPY_REPO={rp}",
                 "/bin/bash", "-c", script]
+        # "installing" goes first: an installer that dies at once runs "_finish fail" before systemd-run returns
+        write_status(env, "installing", version=version)
         if env.run(argv, capture_output=True, timeout=60).returncode != 0:
             raise Fail("couldn't start the installer")
     except Fail as e:
         write_status(env, "failed", version=version, error=str(e), log_tail=log_tail(env))
         log_line(env, f"!! {e}")
         raise
-    write_status(env, "installing", version=version)
     log_line(env, f"installer started for {version}")
     return {"ok": True, "status": "installing", "version": version}
 
@@ -11935,6 +11977,9 @@ systemctl enable streamer-engine.service streamer-ui.service streamer-ytdlp-upda
 systemctl enable --now avahi-daemon.service >/dev/null 2>&1 || warn "avahi-daemon didn't start — the .local name won't work (the IP address still does)"
 systemctl reload avahi-daemon.service >/dev/null 2>&1 || true
 systemctl enable streamer-mdns.service >/dev/null
+# the version is recorded last, just before the restart, so a failed or interrupted update can be retried
+printf '%s\n' "$CANOPY_VERSION" > "$APP_DIR/VERSION"
+printf '%s\n' "$CANOPY_REPO" > "$APP_DIR/REPO"
 systemctl restart streamer-engine.service streamer-ui.service streamer-mdns.service
 systemctl start streamer-ytdlp-update.timer streamer-golibrespot-update.timer
 if [ "$NIGHTLY_REBOOT" = "yes" ]; then

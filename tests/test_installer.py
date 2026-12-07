@@ -74,3 +74,16 @@ def test_usb_install_still_mirrors(tmp_path):
     r = subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert marker.exists()
+
+
+def test_version_written_late_just_before_restart():               # Important 1
+    s = INST.read_text()
+    w = s.index('printf \'%s\\n\' "$CANOPY_VERSION" > "$APP_DIR/VERSION"')
+    assert s.index("# keep a copy of this installer") < w
+    assert s.index("systemctl enable --now avahi-daemon.service") < w
+    assert w < s.index("systemctl restart streamer-engine.service streamer-ui.service")
+
+
+def test_readme_does_not_promise_usb_logo():
+    readme = (INST.parent / "README.md").read_text()
+    assert "the theme and logo, and every song" not in readme

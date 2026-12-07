@@ -104,7 +104,7 @@ Open **System → Updates** and click **Check for updates**.
 - **If a newer version is out,** the page shows its number and what's new. Click **Update** to install it. The page shows progress, keeps working through the restart and reloads when it's done. Music stops for a moment while the box restarts.
 - **If there's nothing newer,** the page says *"You're running the current version, X.Y.Z."*
 
-**What an update keeps:** the port, the `.local` name, settings, logins, streaming accounts, the theme and logo, and every song (USB and uploaded). An update never changes the network settings.
+**What an update keeps:** the port, the `.local` name, settings, logins, streaming accounts, the theme (including a logo uploaded on **System → Theme**) and every song (USB and uploaded). An update never changes the network settings. A logo that came from the USB stick goes back to the built-in one, so upload it on **System → Theme** if you want it kept.
 
 **Include test builds:** test builds are early versions for trying new features. Leave this off on boxes people rely on.
 
