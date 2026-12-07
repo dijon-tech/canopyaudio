@@ -11730,6 +11730,82 @@ if __name__ == "__main__":
 CANOPY_UPDATE_EOF
 chmod 0755 /usr/local/sbin/canopy-update; chown root:root /usr/local/sbin/canopy-update
 install -d -m 0755 -o root -g root /var/lib/canopy-update
+cat > /usr/local/sbin/canopy-port <<'CANOPY_PORT_EOF'
+#!/usr/bin/env python3
+"""canopy-port — the only way the Canopy Audio web page changes its own port (System -> Theme).
+
+Runs as root through one sudoers rule that allows exactly:
+    canopy-port check <port>    is that port usable? (free, or ours)
+    canopy-port apply <port>    move the web page there; undone after 3 minutes unless kept
+    canopy-port keep            keep the new port
+    canopy-port status          current port and any change waiting for Keep
+Internal (timers and boot only, not in sudoers): _revert, _boot.
+Prints one JSON line: {"ok": true, ...} or {"ok": false, "error": "..."}.
+"""
+import re
+import subprocess
+
+RESERVED = {3678: "Spotify (go-librespot)", 7000: "AirPlay", 8701: "the Canopy engine"}
+
+
+class Fail(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- validation
+def parse_port(s):
+    s = str(s).strip()
+    if not re.fullmatch(r"[0-9]{1,5}", s) or not 1 <= int(s) <= 65535:
+        raise Fail("Port must be a number from 1 to 65535.")
+    p = int(s)
+    if p in RESERVED:
+        raise Fail(f"Port {p} is used by {RESERVED[p]}.")
+    return p
+
+
+def port_owner(port, run):
+    """Name of the program listening on TCP <port> ('' if free)."""
+    r = run(["ss", "-Hltnp", f"sport = :{port}"], capture_output=True, text=True, timeout=15)
+    line = next((ln for ln in (r.stdout or "").splitlines() if ln.strip()), "")
+    if not line:
+        return ""
+    m = re.search(r'users:\(\("([^"]+)"', line)
+    return m.group(1) if m else "another program"
+
+
+# --------------------------------------------------------------------------- rewrites
+UI_RE = re.compile(r"^(Environment=STREAMER_UI_PORT=)[0-9]+$", re.M)
+MDNS_RE = re.compile(r"^(ExecStart=/usr/local/sbin/streamer-mdns-alias \S+ )[0-9]+$", re.M)
+AVAHI_RE = re.compile(r"(<port>)[0-9]+(</port>)")
+
+
+def _sub(rx, text, repl, what):
+    out, n = rx.subn(repl, text, count=1)
+    if n != 1:
+        raise Fail(f"Couldn't find the port in {what}; re-run the installer.")
+    return out
+
+
+def set_ui_port(text, port):
+    return _sub(UI_RE, text, rf"\g<1>{int(port)}", "the web page service")
+
+
+def set_mdns_port(text, port):
+    return _sub(MDNS_RE, text, rf"\g<1>{int(port)}", "the .local name service")
+
+
+def set_avahi_port(text, port):
+    return _sub(AVAHI_RE, text, rf"\g<1>{int(port)}\g<2>", "the Bonjour service file")
+
+
+def read_ui_port(text):
+    m = UI_RE.search(text)
+    if not m:
+        raise Fail("Couldn't find the port in the web page service; re-run the installer.")
+    return int(m.group(0).rsplit("=", 1)[1])
+CANOPY_PORT_EOF
+chmod 0755 /usr/local/sbin/canopy-port; chown root:root /usr/local/sbin/canopy-port
+install -d -m 0755 -o root -g root /var/lib/canopy-port
 cat > /usr/local/sbin/canopy-nm-takeover <<'CANOPY_TAKEOVER_EOF'
 #!/bin/bash
 # canopy-nm-takeover — hand this computer's network to NetworkManager so the Canopy Audio web page can manage it
