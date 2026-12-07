@@ -298,3 +298,17 @@ def test_main_rejects_bad_usage(P, box, capsys, argv):
     P.main(argv, env)
     assert json.loads(capsys.readouterr().out)["ok"] is False
     assert run.calls == []
+
+
+def test_boot_revert_never_waits_on_units_ordered_after_it(P, box):
+    """canopy-port-boot runs Before= streamer-ui/streamer-mdns: restarting them from inside it would deadlock boot."""
+    env, run, _ = box()
+    P.apply("80", env)
+    run.calls.clear()
+    P.boot(env)
+    assert run.has("systemctl", "daemon-reload")
+    blocking = [c for c in run.calls if "--no-block" not in c and
+                any(u in c for u in ("streamer-ui", "streamer-mdns", "avahi-daemon"))]
+    assert blocking == []
+    assert not any(c[0] == "systemd-run" for c in run.calls)
+    assert ports(P, env) == (27, "27", "27")

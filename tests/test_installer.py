@@ -96,3 +96,62 @@ def test_engine_status_reports_update_settings(extracted):
     m = re.search(r'"settings": \{k: cfg\[k\] for k in \(([^)]*)\)\}', src)
     keys = re.findall(r'"([a-z_]+)"', m.group(1))
     assert "update_channel" in keys and "update_daily_check" in keys
+
+
+# --------------------------------------------------------------------------- 3.4.1 web page port (canopy-port)
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+
+import pytest  # noqa: E402
+
+PORT_SUDO = ("%s ALL=(root) NOPASSWD: /usr/local/sbin/canopy-port check *, /usr/local/sbin/canopy-port apply *, "
+             "/usr/local/sbin/canopy-port keep, /usr/local/sbin/canopy-port status")
+
+
+def _port_sudoers_printf():
+    m = re.search(r"^printf '(.*canopy-port.*)' \"\$SVC_USER\" \"\$SVC_USER\" > /tmp/canopy-port\.sudoers$",
+                  INST.read_text(), re.M)
+    assert m, "no canopy-port sudoers printf"
+    return m.group(1).encode().decode("unicode_escape") % ("streamer", "streamer")
+
+
+def test_port_sudoers_rule_is_exact():
+    rule = _port_sudoers_printf()
+    assert rule.splitlines()[1] == PORT_SUDO % "streamer"
+    t = INST.read_text()
+    assert "visudo -cf /tmp/canopy-port.sudoers" in t
+    assert "/etc/sudoers.d/canopy-port" in t
+
+
+@pytest.mark.skipif(not shutil.which("visudo"), reason="visudo not installed")
+def test_port_sudoers_rule_parses(tmp_path):
+    f = tmp_path / "canopy-port"
+    f.write_text(_port_sudoers_printf())
+    assert subprocess.run(["visudo", "-cf", str(f)], capture_output=True).returncode == 0
+
+
+def test_port_boot_unit_enabled(extracted):
+    unit = extracted["/etc/systemd/system/canopy-port-boot.service"].read_text()
+    assert "ExecStart=/usr/local/sbin/canopy-port _boot" in unit
+    assert "Type=oneshot" in unit and "Before=streamer-ui.service" in unit
+    assert re.search(r"^systemctl enable .*canopy-port-boot\.service", INST.read_text(), re.M)
+
+
+@pytest.mark.parametrize("port,want,absent", [("80", "http://jakemusic.local/", ":80"),
+                                              ("27", "http://jakemusic.local:27/", None)])
+def test_motd_reads_port_at_login(extracted, tmp_path, port, want, absent):
+    unit = tmp_path / "ui.service"
+    unit.write_text(f"[Service]\nEnvironment=STREAMER_UI_PORT={port}\n")
+    name = tmp_path / "mdns-name"
+    name.write_text("jakemusic\n")
+    motd = extracted["/etc/update-motd.d/60-canopy-audio"]
+    out = subprocess.run(["bash", str(motd)], capture_output=True, text=True,
+                         env={"PATH": "/usr/bin:/bin", "CANOPY_UI_UNIT": str(unit), "CANOPY_MDNS_FILE": str(name)}).stdout
+    assert want in out
+    if absent:
+        assert absent not in out
+
+
+def test_upgrade_still_reads_port_from_unit():
+    assert "CUR_PORT=$(sed -n 's/^Environment=STREAMER_UI_PORT=//p' /etc/systemd/system/streamer-ui.service" \
+        in INST.read_text()

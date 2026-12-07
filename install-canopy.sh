@@ -10996,6 +10996,21 @@ PrivateTmp=yes
 WantedBy=multi-user.target
 EOF
 
+# a web page port change nobody pressed Keep on before a reboot is undone at boot (its timer died with the reboot)
+cat > /etc/systemd/system/canopy-port-boot.service <<'EOF'
+[Unit]
+Description=Canopy Audio - undo a web page port change that wasn't kept
+Before=streamer-ui.service streamer-mdns.service
+ConditionPathExists=/var/lib/canopy-port/pending.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/canopy-port _boot
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
 # ----------------------------------------------------------------------------- network settings helper
 log "Installing the network settings helper"
 cat > /usr/local/sbin/canopy-net <<'CANOPY_NET_EOF'
@@ -11862,13 +11877,19 @@ def _ufw_active(env):
         return False
 
 
-def _write_port(port, env):
-    """Point the web page, the .local announcer and the Bonjour record at <port>, then reload them."""
+def _write_port(port, env, booting=False):
+    """Point the web page, the .local announcer and the Bonjour record at <port>, then reload them.
+
+    booting: called from canopy-port-boot, which runs before streamer-ui/streamer-mdns start; they pick
+    the new files up when they start, and waiting on them from here would hang the boot."""
     new = {f: fn(f.read_text(), port) for f, fn in
            ((env.ui_unit, set_ui_port), (env.mdns_unit, set_mdns_port), (env.avahi, set_avahi_port))}
     for f, text in new.items():                      # every pattern matched before anything is written
         _atomic_write(f, text)
     _sh(env, "systemctl", "daemon-reload")
+    if booting:
+        _sh(env, "systemctl", "--no-block", "reload-or-restart", "avahi-daemon")
+        return
     _sh(env, "systemctl", "restart", "streamer-mdns")      # also rewrites the console login banner
     _sh(env, "systemctl", "reload-or-restart", "avahi-daemon")
 
@@ -11922,16 +11943,17 @@ def keep(env):
     return {"ok": True, "port": current_port(env)}
 
 
-def revert(env):
+def revert(env, booting=False):
     pend = _pending(env)
     if not pend:
         return {"ok": True, "port": current_port(env), "reverted": False}
     old, new = int(pend["old_port"]), current_port(env)
-    _write_port(old, env)
+    _write_port(old, env, booting=booting)
     if _ufw_active(env) and new != old:
         _sh(env, "ufw", "delete", "allow", f"{new}/tcp")
     env.pending.unlink(missing_ok=True)
-    _restart_ui_soon(env)
+    if not booting:
+        _restart_ui_soon(env)
     return {"ok": True, "port": old, "reverted": True}
 
 
@@ -11948,7 +11970,7 @@ def boot(env):
     """At boot: a change nobody kept before the reboot is undone (its timer didn't survive)."""
     if not _pending(env):
         return {"ok": True, "reverted": False}
-    return revert(env)
+    return revert(env, booting=True)
 
 
 ACTIONS = {"check": (check, 1), "apply": (apply, 1), "keep": (keep, 0), "status": (status, 0),
@@ -12129,6 +12151,13 @@ else
     warn "sudo rule for updates failed validation — System -> Updates can check but not install"
 fi
 rm -f /tmp/canopy-update.sudoers
+printf 'Defaults:%s !requiretty, !syslog\n%s ALL=(root) NOPASSWD: /usr/local/sbin/canopy-port check *, /usr/local/sbin/canopy-port apply *, /usr/local/sbin/canopy-port keep, /usr/local/sbin/canopy-port status\n' "$SVC_USER" "$SVC_USER" > /tmp/canopy-port.sudoers
+if visudo -cf /tmp/canopy-port.sudoers >/dev/null; then
+    install -m 0440 -o root -g root /tmp/canopy-port.sudoers /etc/sudoers.d/canopy-port
+else
+    warn "sudo rule for the web page port failed validation — System -> Theme can't change the port"
+fi
+rm -f /tmp/canopy-port.sudoers
 
 # advertise the web page as a service too (shows up in network/Bonjour browser apps)
 mkdir -p /etc/avahi/services
@@ -12157,15 +12186,19 @@ mkdir -p /etc/issue.d   # streamer-mdns rewrites this file when the name changes
     echo
 } > /etc/issue.d/canopy-audio.issue
 mkdir -p /etc/update-motd.d
-cat > /etc/update-motd.d/60-canopy-audio <<EOF
+cat > /etc/update-motd.d/60-canopy-audio <<'CANOPY_MOTD_EOF'
 #!/bin/sh
-ip=\$(ip -4 route get 192.0.2.1 2>/dev/null | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p')
+# reads the port at login, so a change made on System -> Theme shows here too
+unit=${CANOPY_UI_UNIT:-/etc/systemd/system/streamer-ui.service}
+p=$(sed -n 's/^Environment=STREAMER_UI_PORT=//p' "$unit" 2>/dev/null | head -1)
+sfx=""; [ -n "$p" ] && [ "$p" != 80 ] && sfx=":$p"
+ip=$(ip -4 route get 192.0.2.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 echo
-echo "  Canopy Audio web page:  http://\${ip:-<this-ip>}${PORT_SFX}/"
-n=\$(head -1 /var/lib/streamer/mdns-name 2>/dev/null | tr -d '[:space:]')
-[ -n "\$n" ] && [ "\$n" != none ] && echo "                       or:  http://\$n.local${PORT_SFX}/"
-echo "                       or:  http://\$(hostname -s | tr '[:upper:]' '[:lower:]').local${PORT_SFX}/"
-EOF
+echo "  Canopy Audio web page:  http://${ip:-<this-ip>}${sfx}/"
+n=$(head -1 "${CANOPY_MDNS_FILE:-/var/lib/streamer/mdns-name}" 2>/dev/null | tr -d '[:space:]')
+[ -n "$n" ] && [ "$n" != none ] && echo "                       or:  http://$n.local${sfx}/"
+echo "                       or:  http://$(hostname -s | tr '[:upper:]' '[:lower:]').local${sfx}/"
+CANOPY_MOTD_EOF
 chmod 0755 /etc/update-motd.d/60-canopy-audio
 
 # ----------------------------------------------------------------------------- appliance hardening
@@ -12223,7 +12256,7 @@ systemctl daemon-reload
 systemctl enable streamer-engine.service streamer-ui.service streamer-ytdlp-update.timer streamer-golibrespot-update.timer >/dev/null
 systemctl enable --now avahi-daemon.service >/dev/null 2>&1 || warn "avahi-daemon didn't start — the .local name won't work (the IP address still does)"
 systemctl reload avahi-daemon.service >/dev/null 2>&1 || true
-systemctl enable streamer-mdns.service >/dev/null
+systemctl enable streamer-mdns.service canopy-port-boot.service >/dev/null
 # the version is recorded last, just before the restart, so a failed or interrupted update can be retried
 printf '%s\n' "$CANOPY_VERSION" > "$APP_DIR/VERSION"
 printf '%s\n' "$CANOPY_REPO" > "$APP_DIR/REPO"
