@@ -2134,8 +2134,12 @@ class Engine:
                 return True
             return self._outage_faded(now)
         if o.phase == "waiting":
-            return True                             # nothing plays; the return path is Task 5
-        return False                                # on_local: normal tick keeps local going
+            return self._outage_wait(now)
+        if o.phase == "fade_back":
+            return self._outage_fade_back(now)
+        if o.phase == "returning":
+            return self._outage_returning(now)
+        return self._outage_prestart(now)           # on_local: normal tick keeps local going
 
     def _outage_start_from_nothing(self, now):
         """Offline and nothing playing: fade local in, or wait silently."""
@@ -2198,6 +2202,116 @@ class Engine:
             self.current = None
             o.phase = "waiting"
             event("info", "internet down — waiting (no offline music)")
+        return True
+
+    # ---- outage layer: coming back (internet stable again)
+    def _outage_wait(self, now):
+        """Nothing playing: once the internet is stable, fade the best source in from silence."""
+        if not self.net_restored(now):
+            return True
+        k = self.pick()
+        if k is None:
+            return True
+        if self.switch_to(k, "internet back", volume=0):
+            self.start_fade([(k, 0, 100)], self.config.data["outage_fadein_seconds"], now)
+        self.outage.phase = "fade_back"
+        return True
+
+    def _outage_prestart(self, now):
+        """On local: once the internet is stable, start the best source muted and paused."""
+        if not self.net_restored(now) or self.current != "local":
+            return False
+        k = self.pick()
+        if k is None:
+            return False
+        order = self.order()
+        if k == "local":
+            ahead = order[:order.index("local")] if "local" in order else []
+            if not any(self.cooldown.get(a, 0) > now for a in ahead):
+                self.outage = OutageState()         # local is the best source: nothing to return to
+            return False                            # else: the streams are cooling down; retry then
+        src = self.sources[k]
+        try:
+            src.start(volume=0, paused=True)
+        except Exception as e:
+            src.stop()
+            event("error", f"{src.label} failed: start failed: {e}")
+            self.cooldown[k] = now + self.config.data["cooldown_seconds"]
+            return False                            # next tick pre-starts the next source
+        o = self.outage
+        o.phase, o.ret_key, o.ret_ready_at = "returning", k, now
+        o.ret_pos = self.sources["local"].track_pos()
+        event("info", f"internet back, stable {int(now - self.net.up_since)} s — "
+                      f"returning to {src.label} at end of song")
+        return False
+
+    def _outage_returning(self, now):
+        """Local plays on while the pre-started source waits for the end of the song."""
+        cfg = self.config.data
+        o = self.outage
+        src, local = self.sources[o.ret_key], self.sources["local"]
+        if self.net_down():
+            src.stop()
+            event("info", "internet down again — staying on offline music")
+            self._outage_clear_return()
+            return False
+        if not src.alive():
+            self._outage_return_failed(now, "player process exited")
+            return False
+        rem, pos = local.song_remaining(), local.track_pos()
+        if (not local.alive() or (rem is not None and rem <= 1)
+                or (pos is not None and pos != o.ret_pos)):
+            return self._outage_hand_back(now, crossfade=False)
+        if now - o.ret_ready_at >= cfg["outage_return_max_wait"]:
+            return self._outage_hand_back(now, crossfade=True)
+        return False
+
+    def _outage_hand_back(self, now, crossfade):
+        cfg = self.config.data
+        o = self.outage
+        k = o.ret_key
+        try:
+            self.sources[k].resume()                # still at volume 0
+        except Exception as e:
+            self._outage_return_failed(now, f"resume failed: {e}")
+            return False
+        if crossfade:                               # a long local song: don't wait any longer
+            self.start_fade([("local", 100, 0), (k, 0, 100)], cfg["outage_fade_seconds"], now)
+        else:
+            self.sources["local"].stop()
+            self.start_fade([(k, 0, 100)], cfg["outage_return_fade_seconds"], now)
+        self.current = k
+        self.started_at = now
+        self.monitor.last_sound = now
+        self.np = None
+        self.paused = False
+        self.last_reason = "internet back"
+        o.phase = "fade_back"
+        return True
+
+    def _outage_return_failed(self, now, reason):
+        o = self.outage
+        src = self.sources[o.ret_key]
+        src.stop()
+        event("error", f"{src.label} failed: {reason}")
+        self.cooldown[o.ret_key] = now + self.config.data["cooldown_seconds"]
+        self._outage_clear_return()                 # next tick pre-starts the next source
+
+    def _outage_clear_return(self):
+        o = self.outage
+        o.phase, o.ret_key, o.ret_ready_at, o.ret_pos = "on_local", None, None, None
+
+    def _outage_fade_back(self, now):
+        if self.current is None:                    # starting from waiting failed
+            self.fade = None
+            self.outage.phase = "waiting"
+            return True
+        if not self.fade_step(now):
+            return True
+        if self.current != "local":
+            self.sources["local"].stop()
+        event("info", f"back on {self.sources[self.current].label}")
+        self.outage = OutageState()
         return True
 
     # ---- main loop step

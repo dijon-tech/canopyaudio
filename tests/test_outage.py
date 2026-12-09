@@ -146,6 +146,23 @@ class Sim:
     def net_up(self):
         self.net.online, self.net.up_since = True, self.clock.t
 
+    def offline_on_local(self, key="spotify"):
+        self.play(key)
+        self.net_down(); self.run(6)
+        assert self.eng.outage.phase == "on_local" and self.eng.current == "local"
+
+    def local_song(self, remaining=None, pos=None):
+        if remaining is not None:
+            self.sources["local"].remaining = remaining
+        if pos is not None:
+            self.sources["local"].pos = pos
+
+    def returning_to(self, key="spotify"):
+        """Offline on local, then the internet back long enough to pre-start `key`."""
+        self.offline_on_local(); self.local_song(remaining=500)
+        self.net_up(); self.run(61)
+        assert self.eng.outage.phase == "returning" and self.eng.outage.ret_key == key
+
     def start_attempts(self, keys):
         return sum(self.sources[k].starts for k in keys)
 
@@ -366,3 +383,175 @@ def test_net_restored_needs_stable_window(sim):
 def test_engine_builds_netwatch_and_outage_state(E, eng):
     assert isinstance(eng.net, E.NetWatch) and eng.outage == E.OutageState()
     assert eng.outage.phase == "none" and eng.outage.stream is None
+
+
+# --------------------------------------------------------------------------- coming back
+def failing_start(src):
+    def start(volume=100, paused=False):
+        src.starts += 1
+        raise RuntimeError("boom")
+    return start
+
+
+def test_returns_at_end_of_local_song_after_stable(E, sim):
+    sim.offline_on_local(); sim.local_song(remaining=200)
+    n = len(E.EVENTS)
+    sim.net_up(); sim.run(59); assert sim.eng.outage.phase == "on_local"
+    sim.run(2)
+    assert sim.eng.outage.phase == "returning" and sim.src("spotify").paused and sim.vol("spotify") == 0
+    assert sim.eng.current == "local" and sim.src("local").running and sim.vol("local") == 100
+    assert "internet back, stable 60 s — returning to Spotify at end of song" in events(E, n)
+    sim.local_song(remaining=0.5); sim.run(4)
+    assert sim.eng.current == "spotify" and sim.vol("spotify") == 100 and not sim.src("local").running
+    assert sim.eng.outage.phase == "none" and not sim.src("spotify").paused
+    assert "back on Spotify" in events(E, n)
+
+
+def test_return_fades_in_over_return_fade_seconds(sim):
+    sim.returning_to("spotify")
+    sim.local_song(remaining=1.0); sim.run(1.5)
+    assert sim.eng.outage.phase == "fade_back" and not sim.src("local").running
+    assert 0 < sim.vol("spotify") < 100
+    sim.run(2)
+    assert sim.eng.outage.phase == "none" and sim.vol("spotify") == 100
+
+
+def test_returning_keeps_local_now_playing(sim):
+    sim.returning_to("spotify")
+    sim.src("local").now_playing = lambda: "Local Song"
+    sim.run(6)
+    assert sim.eng.np == "Local Song" and sim.eng.current == "local"
+
+
+def test_return_on_track_change(sim):
+    sim.returning_to("spotify")
+    sim.run(30); assert sim.eng.outage.phase == "returning"
+    sim.local_song(pos=1); sim.run(4)
+    assert sim.eng.current == "spotify" and sim.vol("spotify") == 100 and not sim.src("local").running
+    assert sim.eng.outage.phase == "none"
+
+
+def test_return_cap_crossfades_after_max_wait(sim):
+    sim.returning_to("spotify")
+    ready = sim.eng.outage.ret_ready_at
+    sim.run(ready + 359 - sim.clock.t)
+    assert sim.eng.outage.phase == "returning" and sim.eng.current == "local"
+    sim.run(2)
+    assert sim.eng.outage.phase == "fade_back" and sim.eng.current == "spotify"
+    assert sim.src("local").running and 0 < sim.vol("local") < 100 and 0 < sim.vol("spotify") < 100
+    sim.run(5)
+    assert sim.eng.outage.phase == "none" and sim.vol("spotify") == 100 and not sim.src("local").running
+    assert sim.max_silence() < 1.0
+
+
+def test_waiting_fades_primary_in(E, sim):
+    sim.src("local").has_tracks = False
+    sim.play("spotify")
+    sim.net_down(); sim.run(20)
+    assert sim.eng.outage.phase == "waiting"
+    spotify = sim.src("spotify")
+    real_start, start_vols = spotify.start, []
+
+    def start(volume=100, paused=False):
+        start_vols.append(volume)
+        real_start(volume=volume, paused=paused)
+    spotify.start = start
+    n = len(E.EVENTS)
+    sim.net_up(); sim.run(59)
+    assert sim.eng.outage.phase == "waiting" and not spotify.running and start_vols == []
+    sim.run(2)
+    assert start_vols == [0] and sim.eng.current == "spotify" and sim.eng.outage.phase == "fade_back"
+    sim.run(3)
+    assert 0 < sim.vol("spotify") < 100
+    sim.run(6)
+    assert sim.eng.outage.phase == "none" and sim.vol("spotify") == 100 and sim.eng.current == "spotify"
+    assert "back on Spotify" in events(E, n)
+
+
+def test_waiting_start_failure_stays_waiting(sim):
+    sim.src("local").has_tracks = False
+    sim.play("spotify")
+    sim.net_down(); sim.run(20)
+    for k in STREAMS:
+        sim.src(k).start = failing_start(sim.src(k))
+    sim.net_up(); sim.run(70)
+    assert sim.eng.outage.phase == "waiting" and sim.eng.current is None and sim.eng.fade is None
+    assert all(k in sim.eng.cooldown for k in STREAMS)
+
+
+def test_flapping_link_returns_once_after_stable(E, sim):
+    n = len(E.EVENTS)
+    sim.play("spotify")
+    starts = sim.src("spotify").starts
+    for _ in range(5):
+        sim.net_down(); sim.run(15)
+        sim.net_up(); sim.run(15)
+    assert sum(m == "fading to offline music" for m in events(E, n)) == 1
+    assert sim.eng.outage.phase == "on_local" and sim.eng.current == "local"
+    assert sim.start_attempts(STREAMS) == starts
+    sim.run(44)
+    assert sim.eng.outage.phase == "on_local"
+    sim.run(2)
+    assert sim.eng.outage.phase == "returning"
+    assert sum(m == "fading to offline music" for m in events(E, n)) == 1
+
+
+def test_prestart_failure_falls_to_next(sim):
+    sim.offline_on_local(); sim.local_song(remaining=500)
+    sim.src("spotify").start = failing_start(sim.src("spotify"))
+    sim.net_up(); sim.run(62)
+    assert "spotify" in sim.eng.cooldown
+    assert sim.eng.outage.phase == "returning" and sim.eng.outage.ret_key == "pandora"
+    assert sim.src("pandora").paused and sim.vol("pandora") == 0
+    assert sim.eng.current == "local" and sim.src("local").running and sim.vol("local") == 100
+
+
+def test_prestarted_source_dies_falls_to_next(sim):
+    sim.returning_to("spotify")
+    sim.src("spotify").running = False
+    sim.run(2)
+    assert "spotify" in sim.eng.cooldown
+    assert sim.eng.outage.phase == "returning" and sim.eng.outage.ret_key == "pandora"
+    assert sim.eng.current == "local" and sim.src("local").running and sim.vol("local") == 100
+
+
+def test_outage_during_returning_cancels(sim):
+    sim.returning_to("spotify")
+    sim.net_down(); sim.run(1)
+    assert sim.eng.outage.phase == "on_local" and sim.eng.outage.ret_key is None
+    assert not sim.src("spotify").running and "spotify" not in sim.eng.cooldown
+    assert sim.eng.current == "local" and sim.src("local").running and sim.vol("local") == 100
+
+
+def test_failed_promotion_retries_after_cooldown_not_15_min(sim):
+    sim.offline_on_local(); sim.local_song(remaining=5000)
+    real = {k: sim.src(k).start for k in STREAMS}
+    for k in STREAMS:
+        sim.src(k).start = failing_start(sim.src(k))
+    sim.net_up(); sim.run(65)
+    assert all(k in sim.eng.cooldown for k in STREAMS)
+    assert sim.eng.outage.phase == "on_local" and sim.eng.current == "local"
+    tries = sim.start_attempts(STREAMS)
+    for k in STREAMS:
+        sim.src(k).start = real[k]
+    sim.run(110)
+    assert sim.start_attempts(STREAMS) == tries            # still cooling down
+    sim.run(15)                                            # 120 s cooldown runs out; retry_minutes is 15
+    assert sim.eng.outage.phase == "returning" and sim.eng.outage.ret_key == "spotify"
+
+
+def test_local_primary_back_online_ends_outage(sim):
+    sim.eng.config.data["priority"] = ["local", "spotify", "pandora", "radio", "ytmusic"]
+    sim.net_down(); sim.run(10)
+    assert sim.eng.outage.phase == "on_local"
+    sim.net_up(); sim.run(61)
+    assert sim.eng.outage.phase == "none" and sim.eng.current == "local"
+    assert sim.start_attempts(STREAMS) == 0
+
+
+def test_local_dies_while_returning_hands_back(sim):
+    sim.returning_to("spotify")
+    sim.src("local").running = False
+    sim.run(4)
+    assert sim.eng.current == "spotify" and sim.vol("spotify") == 100 and sim.eng.outage.phase == "none"
+    assert "local" not in sim.eng.cooldown
