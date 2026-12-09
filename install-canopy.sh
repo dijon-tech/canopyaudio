@@ -385,6 +385,7 @@ import threading
 import time
 import urllib.parse
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -465,6 +466,16 @@ DEFAULT_CONFIG = {
     "radio_art_lookup": True,            # look up album art for radio songs (iTunes Search API)
     "update_channel": "stable",          # stable | test (System -> Updates: "Include test builds")
     "update_daily_check": True,          # look for an update once a day (never installs on its own)
+    "outage_enabled": True,              # fade to offline music when the internet drops
+    "outage_check_seconds": 5,           # how often NetWatch probes the internet
+    "outage_fail_count": 2,              # consecutive failed rounds before "offline" (config file only)
+    "outage_stable_seconds": 60,         # internet must be back this long before returning
+    "outage_fade_seconds": 5,            # crossfade length into offline music
+    "outage_buffer_margin": 10,          # start the fade with this much buffered audio left
+    "outage_fadein_seconds": 8,          # fade in after silence
+    "outage_return_fade_seconds": 3,     # fade length when returning to the stream
+    "outage_return_max_wait": 360,       # give up waiting for a song end after this (config file only)
+    "outage_targets": ["apresolve.spotify.com:443", "1.1.1.1:443", "8.8.8.8:53"],  # config file only
     "sources": {
         "spotify": {"enabled": True, "shuffle": True, "active": 0, "playlists": [],
                     "auth_mode": "device_auth"},
@@ -1752,6 +1763,81 @@ class CastState:
 
 
 # --------------------------------------------------------------------------- engine
+class NetWatch:
+    """Internet reachability: a round succeeds if any target accepts a TCP connection."""
+
+    CONNECT_TIMEOUT = 3.0
+
+    def __init__(self, cfg_fn, connect=None, clock=time.time):
+        self.cfg_fn = cfg_fn
+        self.connect = connect or self._tcp_connect
+        self.clock = clock
+        self.online = True
+        self.up_since = None
+        self.last_check = 0.0
+        self._fails = 0
+        self._checked = False
+
+    @staticmethod
+    def _tcp_connect(host, port, timeout):
+        try:
+            socket.create_connection((host, port), timeout).close()
+            return True
+        except OSError:
+            return False
+
+    def _targets(self):
+        out = []
+        for t in self.cfg_fn().get("outage_targets") or []:
+            host, _, port = str(t).rpartition(":")
+            try:
+                out.append((host, int(port)))
+            except ValueError:
+                continue
+        return out
+
+    def check_once(self):
+        targets = self._targets()
+        ok = False
+        if targets:
+            with ThreadPoolExecutor(max_workers=len(targets)) as ex:
+                futs = [ex.submit(self.connect, h, p, self.CONNECT_TIMEOUT) for h, p in targets]
+                for f in futs:
+                    try:
+                        ok = bool(f.result()) or ok
+                    except Exception:
+                        pass
+        now = self.clock()
+        self.last_check = now
+        if ok:
+            self._fails = 0
+            self.online = True
+            if self.up_since is None:
+                self.up_since = now
+        else:
+            self._fails += 1
+            self.up_since = None
+            if not self._checked or self._fails >= int(self.cfg_fn().get("outage_fail_count", 2)):
+                self.online = False
+        self._checked = True
+        return ok
+
+    def _loop(self):
+        while True:
+            time.sleep(max(1, float(self.cfg_fn().get("outage_check_seconds", 5))))
+            try:
+                self.check_once()
+            except Exception as e:
+                log.warning("netwatch: %s", e)
+
+    def start(self):
+        self.check_once()
+        threading.Thread(target=self._loop, daemon=True, name="netwatch").start()
+
+    def state(self):
+        return {"online": self.online, "up_since": self.up_since, "last_check": self.last_check}
+
+
 class Engine:
     def __init__(self):
         os.makedirs(DATA, exist_ok=True)

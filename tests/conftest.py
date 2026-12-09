@@ -183,3 +183,36 @@ def fake_session_ok(api_items):
 def fake_session_403_ratelimit():
     return FakeSession({LIST_URL: FakeResponse(403, {"message": "API rate limit exceeded"},
                                                {"X-RateLimit-Remaining": "0"})})
+
+
+# --------------------------------------------------------------------------- engine helpers
+@pytest.fixture(scope="session")
+def E(app_env):
+    import engine
+    return engine
+
+
+@pytest.fixture
+def cfg(E):
+    """cfg(**overrides) -> deep copy of DEFAULT_CONFIG with top-level overrides."""
+    def make(**kw):
+        c = E.deepcopy(E.DEFAULT_CONFIG)
+        c.update(kw)
+        return c
+    return make
+
+
+class FakeClock:
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, s):
+        self.t += s
+
+
+@pytest.fixture
+def clock():
+    return FakeClock()
