@@ -229,7 +229,33 @@ def test_pandora_start_volume_and_paused_args(E, spawned, eng, monkeypatch):
 
 def test_spotify_start_paused_pauses_after_play(E, golib, spotify):
     spotify.start(volume=0, paused=True)
-    assert golib.calls[-2:] == [("POST", "/player/volume", {"volume": 0}), ("POST", "/player/pause", {})]
+    assert golib.calls[-1] == ("POST", "/player/pause", {})
+
+
+def test_spotify_start_low_volume_set_before_play(E, golib, spotify):
+    spotify.start(volume=0, paused=True)
+    paths = [c[1] for c in golib.calls]
+    assert ("POST", "/player/volume", {"volume": 0}) in golib.calls
+    assert paths.index("/player/volume") < paths.index("/player/play")
+    assert paths.count("/player/volume") == 1
+
+
+@pytest.mark.parametrize("failure", ["http", "error"])
+def test_spotify_start_low_volume_failure_is_start_failure(E, golib, spotify, monkeypatch, failure):
+    real = E.requests.request
+
+    def fake(method, url, timeout=None, json=None, **kw):
+        if url.endswith("/player/volume"):
+            if failure == "error":
+                raise requests.ConnectionError("down")
+            r = real(method, url, timeout=timeout, json=json, **kw)
+            r.status_code, r.text = 500, "boom"
+            return r
+        return real(method, url, timeout=timeout, json=json, **kw)
+    monkeypatch.setattr(E.requests, "request", fake)
+    with pytest.raises(RuntimeError):
+        spotify.start(volume=0, paused=True)
+    assert not any(c[1] == "/player/play" for c in golib.calls)
 
 
 def test_spotify_start_default_sets_no_pause(E, golib, spotify):
