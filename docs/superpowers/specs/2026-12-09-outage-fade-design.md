@@ -89,7 +89,7 @@ needs the internet (everything except `local`).
 When NetWatch reports *restored*:
 
 - **From local:** pre-start the best available source (normal `pick()` order) **muted and paused** in the
-  background while local keeps playing. When the current local song has ≤ 1 s left (or the track
+  background while local keeps playing. When the current local song has ≤ 1.5 s left (checked 10×/s while returning) (or the track
   changes), stop local and unpause the new source, fading it 0 → 100 over `outage_return_fade_seconds`
   (default **3**).
   - If the pre-start fails, that source gets the normal cooldown and the next one in order is pre-started.

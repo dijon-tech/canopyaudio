@@ -22,7 +22,7 @@
 - Clamps on save: check 2–60, stable 10–600, fade 1–30, margin 3–60, fade-in 1–30, return fade 1–30. `outage_fail_count`, `outage_targets`, `outage_return_max_wait` are config-file only.
 - Net check: TCP connect, 3 s timeout per target, targets in parallel; **up if any target answers**; failed DNS = failed target.
 - Silence safety net while riding the buffer: **2 s** of monitor silence → fade now.
-- Return trigger from local: local song has **≤ 1 s** left, or its playlist position changed, or `outage_return_max_wait` elapsed (then crossfade over `outage_fade_seconds`).
+- Return trigger from local: local song has **≤ 1.5 s** (final-review ruling; was 1 s) left, or its playlist position changed, or `outage_return_max_wait` elapsed (then crossfade over `outage_fade_seconds`).
 - Now Playing copy (exact): `Internet down — playing offline music` (phases `fading`, `on_local`), `Internet down — waiting to resume` (`waiting`), `Internet back — returning to {label} after this song` (`returning`), `Internet down — switching to offline music soon` (`riding`; **plan's call**, the spec has no line for this phase).
 - Event copy (exact prefixes): `internet down — riding buffer ({label}, {n} s left)`, `fading to offline music`, `internet down — waiting (no offline music)`, `internet back, stable {n} s — returning to {label} at end of song`, `back on {label}`.
 - Silence-failover and the `retry_minutes` promotion stay for failures that aren't network related; promotion is skipped while `outage.phase != "none"`.
