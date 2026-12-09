@@ -706,6 +706,7 @@ def which(name, *extra):
 # --------------------------------------------------------------------------- sources
 class Source:
     key = ""
+    needs_internet = True
 
     def __init__(self, engine):
         self.engine = engine
@@ -742,8 +743,16 @@ class Source:
     def precheck(self):
         return self.eligible()
 
-    def start(self):
+    def start(self, volume=100, paused=False):
         raise NotImplementedError
+
+    def set_volume(self, pct):
+        """Source-level volume (0-100), for fades. Sources that can't do it ignore the call."""
+        pass
+
+    def buffer_seconds(self):
+        """Seconds of audio already buffered ahead, or None when unknown."""
+        return None
 
     def stop(self):
         kill(self.proc)
@@ -795,6 +804,19 @@ class MpvSource(Source):
     def sock(self):
         return os.path.join(RUN, f"mpv-{self.key}.sock")
 
+    def set_volume(self, pct):
+        try:
+            mpv_ipc(self.sock(), ["set_property", "volume", pct])
+        except OSError:
+            pass
+
+    def buffer_seconds(self):
+        cache = self.mpv_prop("demuxer-cache-duration")
+        if cache is None:
+            return None
+        rem = self.mpv_prop("time-remaining")
+        return cache if rem is None else min(cache, rem)
+
     def configured(self):
         if not self.mpv():
             return False, "mpv not installed"
@@ -811,7 +833,7 @@ class MpvSource(Source):
             random.shuffle(items)
         return items
 
-    def start(self):
+    def start(self, volume=100, paused=False):
         pl = self.active_playlist()
         items = self.build_playlist(pl["ref"])
         if not items:
@@ -828,9 +850,9 @@ class MpvSource(Source):
         except FileNotFoundError:
             pass
         args = [self.mpv(), "--no-video", "--no-terminal", "--idle=no",
-                "--loop-playlist=inf", "--ao=pulse", "--volume=100",
+                "--loop-playlist=inf", "--ao=pulse", f"--volume={volume}",
                 "--msg-level=all=warn", "--input-ipc-server=" + self.sock(),
-                "--playlist=" + m3u] + self.extra_args()
+                "--playlist=" + m3u] + (["--pause"] if paused else []) + self.extra_args()
         self.proc = spawn(args, self.key)
         time.sleep(1.5)
         if not self.alive():
@@ -934,6 +956,16 @@ class LocalSource(MpvSource):
     replay the same order every loop and never plays the same track twice in a row."""
     key = "local"
     ALWAYS_SHUFFLE = True
+    needs_internet = False
+
+    def song_remaining(self):
+        return self.mpv_prop("time-remaining")
+
+    def track_pos(self):
+        return self.mpv_prop("playlist-pos")
+
+    def playable(self):
+        return self.precheck()[0]
 
     def art(self):
         path = self.mpv_prop("path")
@@ -1066,7 +1098,7 @@ class RadioSource(MpvSource):
         a = a if 0 <= a < len(pls) else 0
         return pls[a:] + pls[:a]
 
-    def start(self):
+    def start(self, volume=100, paused=False):
         tried = []
         for st in self.candidates()[:5]:
             ok, why = self.probe(st["ref"])
@@ -1074,7 +1106,7 @@ class RadioSource(MpvSource):
                 tried.append(f"{st['name']}: {why}")
                 event("warning", f"Internet Radio: '{st['name']}' unreachable ({why}), trying next station")
                 continue
-            self._launch(st)
+            self._launch(st, volume=volume, paused=paused)
             return
         raise RuntimeError("no station reachable — " + "; ".join(tried))
 
@@ -1087,7 +1119,7 @@ class RadioSource(MpvSource):
                 self.cfg["active"] = pls.index(st)
                 self.engine.config.save()
 
-    def _launch(self, st):
+    def _launch(self, st, volume=100, paused=False):
         os.makedirs(RUN, exist_ok=True)
         try:
             os.unlink(self.sock())
@@ -1097,8 +1129,8 @@ class RadioSource(MpvSource):
         with open(m3u, "w") as f:
             f.write("#EXTM3U\n" + st["ref"] + "\n")
         args = [self.mpv(), "--no-video", "--no-terminal", "--idle=no", "--loop-playlist=inf",
-                "--ao=pulse", "--volume=100", "--msg-level=all=warn", "--cache=yes", "--cache-secs=15",
-                "--input-ipc-server=" + self.sock(), "--playlist=" + m3u]
+                "--ao=pulse", f"--volume={volume}", "--msg-level=all=warn", "--cache=yes", "--cache-secs=15",
+                "--input-ipc-server=" + self.sock(), "--playlist=" + m3u] + (["--pause"] if paused else [])
         self.proc = spawn(args, self.key)
         time.sleep(1.5)
         if not self.alive():
@@ -1351,7 +1383,7 @@ class PandoraSource(MpvSource):
         u = self.arts.get(self.mpv_prop("path") or "")
         return {"url": u} if u else None
 
-    def start(self):
+    def start(self, volume=100, paused=False):
         pl = self.active_playlist()
         token = pandora_station_ref(pl["ref"])
         tracks = self.fetch_tracks(token)
@@ -1362,9 +1394,9 @@ class PandoraSource(MpvSource):
             os.unlink(self.sock())
         except FileNotFoundError:
             pass
-        args = [self.mpv(), "--no-video", "--no-terminal", "--idle=yes", "--ao=pulse", "--volume=100",
+        args = [self.mpv(), "--no-video", "--no-terminal", "--idle=yes", "--ao=pulse", f"--volume={volume}",
                 "--msg-level=all=warn", "--cache=yes", "--prefetch-playlist=yes",
-                "--input-ipc-server=" + self.sock()]
+                "--input-ipc-server=" + self.sock()] + (["--pause"] if paused else [])
         self.proc = spawn(args, self.key)
         for _ in range(50):
             if os.path.exists(self.sock()) or not self.alive():
@@ -1584,7 +1616,13 @@ class SpotifySource(Source):
         raise RuntimeError("go-librespot did not become ready (login failed? check Logs page)")
 
     # ---- playback
-    def start(self):
+    def set_volume(self, pct):
+        try:
+            self.api("POST", "/player/volume", json={"volume": pct}, timeout=3)
+        except requests.RequestException:
+            pass
+
+    def start(self, volume=100, paused=False):
         self.stop_pairing()
         pl = self.active_playlist()
         uri = spotify_uri(pl["ref"])
@@ -1604,6 +1642,12 @@ class SpotifySource(Source):
             self.api("POST", "/player/repeat_context", json={"repeat_context": True})
         except requests.RequestException:
             pass
+        self.set_volume(volume)
+        if paused:
+            try:
+                self.api("POST", "/player/pause", json={}, timeout=3)
+            except requests.RequestException:
+                pass
         event("info", f"Spotify: playing '{pl['name']}' as {self.username() or '?'}")
 
     def now_playing(self):
@@ -1901,7 +1945,7 @@ class Engine:
         self.np = None
         self.paused = False
 
-    def switch_to(self, key, reason):
+    def switch_to(self, key, reason, volume=100, paused=False):
         self.stop_current()
         src = self.sources[key]
         self.last_reason = reason
@@ -1910,7 +1954,7 @@ class Engine:
             self.current = key
             self.starting = True
             self.started_at = time.time()
-            src.start()
+            src.start(volume=volume, paused=paused)
             self.started_at = time.time()
             self.cooldown.pop(key, None)
             self.all_down_logged = False
