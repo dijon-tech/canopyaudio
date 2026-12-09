@@ -1807,6 +1807,22 @@ class CastState:
     ended_at: float = None           # set when the cast stopped; resume after the grace period
 
 
+# --------------------------------------------------------------------------- fades
+def fade_level(v0, v1, frac):
+    """Volume % between v0 and v1 at frac (0..1), cubic so equal steps sound about equally loud."""
+    frac = min(1.0, max(0.0, frac))
+    if v1 >= v0:
+        return round(v0 + (v1 - v0) * frac ** 3)
+    return round(v1 + (v0 - v1) * (1 - frac) ** 3)
+
+
+@dataclass
+class Fade:
+    parts: list                      # [(source key, from %, to %)]
+    start: float
+    seconds: float
+
+
 # --------------------------------------------------------------------------- engine
 class NetWatch:
     """Internet reachability: a round succeeds if any target accepts a TCP connection."""
@@ -2714,12 +2730,32 @@ class Engine:
             except Exception as e:
                 event("error", f"command error: {e}")
             try:
+                if self.fade:
+                    self.fade_step(time.time())
                 self.tick()
             except Exception as e:
                 event("error", f"loop error: {e}")
                 time.sleep(2)
             sd_notify("WATCHDOG=1")
-            time.sleep(1)
+            time.sleep(0.1 if self.fade else 1)
+
+    def start_fade(self, parts, seconds, now):
+        self.fade = Fade(list(parts), now, seconds)
+        for key, v0, _ in parts:
+            self.sources[key].set_volume(v0)
+
+    def fade_step(self, now):
+        """Apply the current fade level; True (and fade cleared) once it has finished."""
+        f = self.fade
+        if f is None:
+            return True
+        done = now >= f.start + f.seconds
+        frac = 1.0 if done or f.seconds <= 0 else (now - f.start) / f.seconds
+        for key, v0, v1 in f.parts:
+            self.sources[key].set_volume(fade_level(v0, v1, frac))
+        if done:
+            self.fade = None
+        return done
 
 
 def make_handler(engine):
