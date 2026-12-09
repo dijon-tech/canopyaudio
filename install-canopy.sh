@@ -1817,11 +1817,20 @@ class CastState:
 
 # --------------------------------------------------------------------------- fades
 def fade_level(v0, v1, frac):
-    """Volume % between v0 and v1 at frac (0..1), cubic so equal steps sound about equally loud."""
+    """mpv volume % between v0 and v1 at frac (0..1). Equal-power in amplitude: a fade-out follows
+    cos(frac*pi/2), a fade-in sin(frac*pi/2), so a crossfade never dips below -3 dB. mpv's volume is
+    already cubic (amplitude = (pct/100)^3), so the curve works in amplitude and converts back."""
     frac = min(1.0, max(0.0, frac))
-    if v1 >= v0:
-        return round(v0 + (v1 - v0) * frac ** 3)
-    return round(v1 + (v0 - v1) * (1 - frac) ** 3)
+    if frac <= 0 or v0 == v1:
+        return v0
+    if frac >= 1:
+        return v1
+    a0, a1 = (v0 / 100) ** 3, (v1 / 100) ** 3
+    if v1 > v0:
+        g = a0 + (a1 - a0) * math.sin(frac * math.pi / 2)
+    else:
+        g = a1 + (a0 - a1) * math.cos(frac * math.pi / 2)
+    return round(100 * g ** (1 / 3))
 
 
 @dataclass
@@ -1855,9 +1864,10 @@ class NetWatch:
     CONNECT_TIMEOUT = 3.0
     WAIT_BOUND = CONNECT_TIMEOUT + 1   # hard cap on one round (covers slow DNS)
 
-    def __init__(self, cfg_fn, connect=None, clock=time.time):
+    def __init__(self, cfg_fn, connect=None, clock=time.time, extra_targets_fn=None):
         self.cfg_fn = cfg_fn
         self.connect = connect or self._tcp_connect
+        self.extra_targets_fn = extra_targets_fn or (lambda: [])   # [(host, port)]: the streams' own hosts
         self.clock = clock
         self.online = True
         self.up_since = None
@@ -1881,7 +1891,11 @@ class NetWatch:
                 out.append((host, int(port)))
             except ValueError:
                 continue
-        return out
+        try:
+            out += [(str(h), int(p)) for h, p in self.extra_targets_fn()]
+        except Exception as e:
+            log.warning("netwatch: stream hosts: %s", e)
+        return list(dict.fromkeys(out))
 
     def check_once(self):
         targets = self._targets()
@@ -1964,7 +1978,8 @@ class Engine:
         self._art_for = None                        # (source key, now-playing text) the art belongs to
         self.cast = CastState()
         self.cast_resume = None                     # {"key", "paused", "playing", "mode"}
-        self.net = NetWatch(lambda: self.config.data)   # started in run(): first check is synchronous
+        self.net = NetWatch(lambda: self.config.data,   # started in run(): first check is synchronous
+                            extra_targets_fn=self.outage_extra_targets)
         self.outage = OutageState()
         self.airplay = AirPlay(self, data_dir=DATA, run_dir=RUN)
         self.bt = BluetoothManager(self)            # started in run(): needs the system D-Bus
@@ -2052,8 +2067,9 @@ class Engine:
             c.kind, c.device, c.since, c.track, c.art, c.ended_at = kind, device or c.device, now, track, None, None
             event("info", f"casting from {device or 'a device'} ({kind})")
             return
+        level = None
         if self.outage.phase in ("fading", "fade_back"):    # the cast wins: drop the fade
-            self._outage_release(now, current_volume="set")
+            level = self._outage_release(now)
             if self.current == "local":
                 self.outage = OutageState(phase="on_local", since=now)
         r = {"key": self.current, "paused": self.paused, "playing": self.playing, "mode": None}
@@ -2063,6 +2079,8 @@ class Engine:
                 src.pause()
                 self.paused, self.paused_at = True, now
                 r["mode"] = "resume"
+                if level is not None and level < 100:
+                    src.set_volume(100)             # paused first: no blip at full volume
             except RuntimeError:
                 src.stop()
                 self.current, self.np = None, None
@@ -2132,6 +2150,28 @@ class Engine:
         return (self.net.online and self.net.up_since is not None
                 and now - self.net.up_since >= self.config.data["outage_stable_seconds"])
 
+    def outage_extra_targets(self):
+        """Hosts of the enabled internet sources, probed with outage_targets: a network that blocks
+        outside DNS / well-known addresses still lets the streams through."""
+        srcs, out = self.config.data["sources"], []
+        radio = srcs.get("radio", {})
+        pls = radio.get("playlists") or []
+        if radio.get("enabled", True) and pls:
+            i = radio.get("active", 0)
+            st = pls[i] if isinstance(i, int) and 0 <= i < len(pls) else pls[0]
+            try:
+                u = urllib.parse.urlsplit(str(st.get("ref", "")))
+                port = u.port or {"https": 443, "http": 80}.get(u.scheme)
+            except ValueError:
+                u, port = None, None
+            if u is not None and u.hostname and port:
+                out.append((u.hostname, port))
+        if srcs.get("pandora", {}).get("enabled", True):
+            out.append(("tuner.pandora.com", 443))
+        if srcs.get("ytmusic", {}).get("enabled", True):
+            out.append(("music.youtube.com", 443))
+        return out
+
     def outage_busy(self):
         """An outage is being handled (or the internet is down): don't start internet sources."""
         return self.outage.phase != "none" or self.net_down()
@@ -2186,8 +2226,9 @@ class Engine:
 
     def _outage_release(self, now, current_volume=None):
         """Leave the outage layer: stop what it started (all but the current source), drop the fade.
-        current_volume: None leaves the current source as it is (it is about to be stopped), "set"
-        puts it back to 100 (it is paused), "fade" brings it back up to 100 with a fade."""
+        current_volume: None leaves the current source as it is (it is about to be stopped or paused),
+        "fade" brings it back up to 100 with a fade. Returns the current source's fade level (None if
+        it was not fading)."""
         o, f = self.outage, self.fade
         keys = {o.stream, o.ret_key} | ({"local"} if o.to_local else set())
         level = None
@@ -2201,10 +2242,9 @@ class Engine:
         for k in keys - {None, self.current}:
             self.sources[k].stop()
         self.outage = OutageState()
-        if level is not None and level < 100 and current_volume == "set":
-            self.sources[self.current].set_volume(100)
-        elif level is not None and level < 100 and current_volume == "fade":
+        if level is not None and level < 100 and current_volume == "fade":
             self.start_fade([(self.current, level, 100)], self.config.data["outage_fade_seconds"], now)
+        return level
 
     def _outage_pause(self, now):
         """Pause pressed mid-fade: pause wins. The incoming source ends up paused at full volume."""
@@ -2323,6 +2363,7 @@ class Engine:
                 self.outage = OutageState()         # local is the best source: nothing to return to
             return False                            # else: the streams are cooling down; retry then
         src = self.sources[k]
+        pos = self.sources["local"].track_pos()     # before the start: a song change during it counts
         try:
             src.start(volume=0, paused=True)
         except Exception as e:
@@ -2332,7 +2373,7 @@ class Engine:
             return False                            # next tick pre-starts the next source
         o = self.outage
         o.phase, o.ret_key, o.ret_ready_at, o.ret_wait_paused = "returning", k, now, 0.0
-        o.ret_pos = self.sources["local"].track_pos()
+        o.ret_pos = pos
         event("info", f"internet back, stable {int(now - self.net.up_since)} s — "
                       f"returning to {src.label} at end of song")
         return False
@@ -2347,13 +2388,19 @@ class Engine:
             event("info", "internet down again — staying on offline music")
             self._outage_clear_return()
             return False
+        ok, why = src.eligible()
+        if not ok:                                  # e.g. disabled since the pre-start
+            self._outage_return_failed(now, why)
+            return False
         if not src.alive():
             self._outage_return_failed(now, "player process exited")
             return False
         if self.paused:                             # paused on purpose: hand back after resume
             return False
         rem, pos = local.song_remaining(), local.track_pos()
-        if (not local.alive() or (rem is not None and rem <= 1)
+        if o.ret_pos is None:                       # position unknown at the pre-start: learn it now
+            o.ret_pos = pos
+        if (not local.alive() or (rem is not None and rem <= 1.5)
                 or (pos is not None and pos != o.ret_pos)):
             return self._outage_hand_back(now, crossfade=False)
         if now - o.ret_ready_at - o.ret_wait_paused >= cfg["outage_return_max_wait"]:
@@ -3092,7 +3139,11 @@ class Engine:
                 event("error", f"loop error: {e}")
                 time.sleep(2)
             sd_notify("WATCHDOG=1")
-            time.sleep(0.1 if self.fade else 1)
+            time.sleep(self.loop_delay())
+
+    def loop_delay(self):
+        """Seconds between ticks: fast while a fade runs or a return waits for the song end."""
+        return 0.1 if self.fade or self.outage.phase == "returning" else 1
 
     def start_fade(self, parts, seconds, now):
         self.fade = Fade(list(parts), now, seconds)

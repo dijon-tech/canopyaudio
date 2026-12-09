@@ -180,7 +180,7 @@ class Sim:
         end = self.clock.t + seconds - 1e-6
         while self.clock.t < end:
             self.eng.tick()
-            dt = 0.1 if self.eng.fade else 1.0
+            dt = self.eng.loop_delay()
             heard = self.audible()
             for s in self.sources.values():
                 if s.running and not s.paused and s.needs_internet and not self.net.online and s.buffer:
@@ -250,8 +250,10 @@ def test_spotify_fades_immediately(E, sim):
 
 def test_crossfade_uses_fade_seconds(sim):
     sim.play("spotify"); sim.eng.config.data["outage_fade_seconds"] = 3
-    sim.net_down(); sim.run(2.95)
+    sim.net_down(); sim.run(2.5)
     assert sim.eng.outage.phase == "fading" and 0 < sim.vol("local") < 100
+    sim.run(0.45)
+    assert sim.eng.outage.phase == "fading" and sim.eng.fade is not None
     sim.run(0.5)
     assert sim.eng.outage.phase == "on_local"
 
@@ -905,3 +907,70 @@ def test_cast_during_riding_then_ending_offline_goes_to_local(sim):
     sim.eng.tick()
     assert not sim.src("pandora").running and sim.eng.current == "local"
     assert sim.eng.outage.phase == "fading" and sim.vol("local") < 100
+
+
+# --------------------------------------------------------------------------- final-review fixes
+def test_unknown_track_pos_at_prestart_is_not_a_track_change(sim):
+    sim.offline_on_local(); sim.local_song(remaining=500)
+    sim.src("local").pos = None                    # position not known yet when the pre-start runs
+    sim.net_up(); sim.run(61)
+    assert sim.eng.outage.phase == "returning"
+    sim.src("local").pos = 3; sim.run(5)           # first good read: the same song, not a change
+    assert sim.eng.outage.phase == "returning" and sim.eng.current == "local"
+    assert sim.src("local").running and sim.vol("local") == 100
+    sim.local_song(pos=4); sim.run(4)              # a real track change hands back
+    assert sim.eng.current == "spotify" and sim.eng.outage.phase == "none"
+
+
+def test_track_pos_read_before_prestart(sim):
+    sim.offline_on_local(); sim.local_song(remaining=500, pos=0)
+    spotify = sim.src("spotify")
+    real_start = spotify.start
+
+    def slow_start(volume=100, paused=False):
+        sim.local_song(pos=1)                      # local moved on to the next song during the start
+        real_start(volume=volume, paused=paused)
+    spotify.start = slow_start
+    sim.net_up(); sim.run(65)
+    assert sim.eng.current == "spotify" and sim.eng.outage.phase == "none"
+    assert not sim.src("local").running
+
+
+def test_cast_mid_crossfade_pauses_stream_before_full_volume(sim):
+    fading_from(sim, "spotify")
+    sp, log = sim.src("spotify"), []
+    real_set, real_pause = sp.set_volume, sp.pause
+    sp.set_volume = lambda pct: (log.append(("volume", pct)), real_set(pct))
+    sp.pause = lambda: (log.append(("pause",)), real_pause())
+    sim.eng.cast_started("airplay", "phone")
+    assert ("volume", 100) in log and ("pause",) in log
+    assert log.index(("pause",)) < log.index(("volume", 100))
+    assert sp.paused and sp.volume == 100
+
+
+@pytest.mark.parametrize("remaining, handed_back", [(1.4, True), (1.5, True), (1.6, False)])
+def test_song_end_threshold(sim, remaining, handed_back):
+    sim.returning_to("spotify")
+    sim.local_song(remaining=remaining); sim.eng.tick()
+    assert (sim.eng.current == "spotify") is handed_back
+    assert sim.eng.outage.phase == ("fade_back" if handed_back else "returning")
+
+
+def test_loop_ticks_fast_while_returning(sim):
+    sim.offline_on_local(); sim.local_song(remaining=500)
+    assert sim.eng.outage.phase == "on_local" and sim.eng.loop_delay() == 1
+    sim.net_up(); sim.run(61)
+    assert sim.eng.outage.phase == "returning" and sim.eng.fade is None
+    assert sim.eng.loop_delay() == 0.1
+
+
+def test_disabled_return_source_is_not_handed_back(E, sim):
+    sim.returning_to("spotify")
+    sim.src("spotify").eligible = lambda: (False, "disabled")
+    n = len(E.EVENTS)
+    sim.local_song(remaining=0.5); sim.eng.tick()
+    assert sim.eng.current == "local" and sim.eng.outage.phase == "on_local"
+    assert not sim.src("spotify").running and sim.vol("local") == 100
+    assert "Spotify failed: disabled" in events(E, n)
+    sim.run(5)
+    assert sim.eng.current == "pandora" and not sim.src("spotify").running

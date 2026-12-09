@@ -44,3 +44,24 @@ def test_new_engine_has_no_fade(eng):
 
 def test_fade_step_without_fade_is_done(eng, vol):
     assert eng.fade_step(10.0) is True and vol.last == {}
+
+
+def test_crossfade_keeps_equal_power(E):
+    """mpv's volume is cubic (amplitude = (p/100)^3): summed power through a crossfade stays >= -3 dB."""
+    for i in range(21):
+        p_out, p_in = E.fade_level(100, 0, i / 20), E.fade_level(0, 100, i / 20)
+        assert (p_out / 100) ** 6 + (p_in / 100) ** 6 >= 0.5, (i, p_out, p_in)
+
+
+def test_fade_level_is_equal_power_in_amplitude(E):
+    # halfway: amplitude sin(pi/4) = 0.707, mpv percent = 100 * 0.707^(1/3) = 89
+    assert E.fade_level(0, 100, 0.5) == 89 and E.fade_level(100, 0, 0.5) == 89
+
+
+def test_fade_level_partial_range_endpoints_and_order(E):
+    assert E.fade_level(37, 100, 0) == 37 and E.fade_level(37, 100, 1) == 100
+    assert E.fade_level(60, 20, 0) == 60 and E.fade_level(60, 20, 1) == 20 and E.fade_level(60, 20, -1) == 60
+    up = [E.fade_level(37, 100, i / 20) for i in range(21)]
+    down = [E.fade_level(60, 20, i / 20) for i in range(21)]
+    assert up == sorted(up) and down == sorted(down, reverse=True)
+    assert E.fade_level(50, 50, 0.3) == 50
