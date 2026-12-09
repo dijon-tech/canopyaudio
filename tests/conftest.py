@@ -24,6 +24,8 @@ def extracted(tmp_path_factory):
 def app_env(extracted, tmp_path_factory):
     data = tmp_path_factory.mktemp("data")
     os.environ["STREAMER_DATA"] = str(data)
+    os.environ["STREAMER_RUN"] = str(data / "run")          # CI runs as a normal user: no /run/streamer
+    os.environ["STREAMER_OFFLINE_DIR"] = str(data / "offline")
     os.environ.setdefault("CANOPY_NET_HELPER", str(data / "no-net-helper"))
     return data
 
