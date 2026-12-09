@@ -49,7 +49,7 @@ def test_settings_page_shows_outage_fields(admin_client, ui_mod, monkeypatch):
                   "Fade in after silence (seconds)", "Fade in when returning (seconds)"):
         assert label in html
     assert 'name="outage_stable_seconds" value="90"' in html
-    assert 'name="outage_enabled" >' in html or 'name="outage_enabled"  >' in html or "checked> Fade to offline" not in html
+    assert 'name="outage_enabled" checked>' not in html   # saved as off -> unchecked
 
 
 def test_settings_post_sends_clamped_values(admin_client, engine_calls):
