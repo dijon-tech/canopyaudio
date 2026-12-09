@@ -1844,6 +1844,7 @@ class OutageState:
     ret_key: str | None = None       # return path (Task 5)
     ret_ready_at: float | None = None
     ret_pos: int | None = None
+    ret_wait_paused: float = 0.0     # time paused (or cast over) while returning: not part of the max wait
     no_buffer: bool = False          # treat the stream as having nothing buffered
 
 
@@ -2099,6 +2100,8 @@ class Engine:
             paused_for = now - self.paused_at
             self.paused = False
             self.monitor.last_sound = time.time()
+            if self.outage.phase == "returning":
+                self.outage.ret_wait_paused += paused_for
             try:
                 src.resume(paused_for)
                 event("info", f"resuming {src.label}")
@@ -2328,7 +2331,7 @@ class Engine:
             self.cooldown[k] = now + self.config.data["cooldown_seconds"]
             return False                            # next tick pre-starts the next source
         o = self.outage
-        o.phase, o.ret_key, o.ret_ready_at = "returning", k, now
+        o.phase, o.ret_key, o.ret_ready_at, o.ret_wait_paused = "returning", k, now, 0.0
         o.ret_pos = self.sources["local"].track_pos()
         event("info", f"internet back, stable {int(now - self.net.up_since)} s — "
                       f"returning to {src.label} at end of song")
@@ -2353,7 +2356,7 @@ class Engine:
         if (not local.alive() or (rem is not None and rem <= 1)
                 or (pos is not None and pos != o.ret_pos)):
             return self._outage_hand_back(now, crossfade=False)
-        if now - o.ret_ready_at >= cfg["outage_return_max_wait"]:
+        if now - o.ret_ready_at - o.ret_wait_paused >= cfg["outage_return_max_wait"]:
             return self._outage_hand_back(now, crossfade=True)
         return False
 
@@ -2391,6 +2394,7 @@ class Engine:
     def _outage_clear_return(self):
         o = self.outage
         o.phase, o.ret_key, o.ret_ready_at, o.ret_pos = "on_local", None, None, None
+        o.ret_wait_paused = 0.0
 
     def _outage_fade_back(self, now):
         if self.current is None:                    # starting from waiting failed
@@ -2609,6 +2613,8 @@ class Engine:
         paused_for = time.time() - self.paused_at
         self.paused = False
         self.monitor.last_sound = time.time()        # restart the silence timer from now
+        if self.outage.phase == "returning":
+            self.outage.ret_wait_paused += paused_for   # the max wait counts playing time only
         offline = self.net_down() and src.needs_internet
         if offline:
             self.outage.no_buffer = True             # the next tick fades to offline music / waits

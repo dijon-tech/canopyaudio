@@ -733,12 +733,43 @@ def test_pause_during_fade_back_pauses_incoming(sim):
 
 def test_pause_during_returning_holds_hand_back(sim):
     sim.returning_to("spotify")
-    cmd(sim, "pause")
-    sim.local_song(remaining=0.5); sim.run(400)    # past the song end and the 360 s max wait
+    cmd(sim, "pause"); sim.run(400)                # longer than the 360 s max wait
     assert sim.eng.outage.phase == "returning" and sim.eng.current == "local" and sim.eng.paused
     assert sim.src("spotify").paused and not sim.audible()
+    cmd(sim, "resume"); sim.run(4)                 # paused time doesn't count toward the max wait
+    assert sim.eng.outage.phase == "returning" and sim.eng.current == "local" and not sim.eng.paused
+    assert sim.vol("local") == 100 and sim.src("spotify").paused
+    sim.local_song(remaining=0.5); sim.run(4)      # the song-end trigger still applies
+    assert sim.eng.current == "spotify" and sim.eng.outage.phase == "none" and sim.vol("spotify") == 100
+
+
+def test_pause_during_returning_holds_song_end_until_resume(sim):
+    sim.returning_to("spotify")
+    cmd(sim, "pause")
+    sim.local_song(remaining=0.5); sim.run(30)
+    assert sim.eng.outage.phase == "returning" and sim.eng.paused and not sim.audible()
     cmd(sim, "resume"); sim.run(4)
     assert sim.eng.current == "spotify" and sim.eng.outage.phase == "none" and sim.vol("spotify") == 100
+
+
+def test_max_wait_excludes_paused_time(sim):
+    sim.returning_to("spotify")
+    ready = sim.eng.outage.ret_ready_at
+    sim.run(100)
+    cmd(sim, "pause"); sim.run(400); cmd(sim, "resume")
+    sim.run(ready + 400 + 359 - sim.clock.t)        # 359 s of playing time since ready
+    assert sim.eng.outage.phase == "returning" and sim.eng.current == "local"
+    sim.run(3)
+    assert sim.eng.outage.phase == "fade_back" and sim.eng.current == "spotify"
+
+
+def test_cast_during_returning_does_not_count_toward_max_wait(sim):
+    sim.returning_to("spotify")
+    sim.eng.cast_started("airplay", "phone"); sim.run(400)
+    sim.eng.cast_ended("airplay"); sim.run(10)     # grace
+    sim.run(4)
+    assert sim.eng.outage.phase == "returning" and sim.eng.current == "local" and not sim.eng.paused
+    assert sim.src("local").running and not sim.src("local").paused and sim.src("spotify").paused
 
 
 def test_cast_ending_during_outage_goes_to_local(sim):
