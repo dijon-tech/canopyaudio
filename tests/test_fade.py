@@ -36,3 +36,11 @@ def test_fade_step_ends_with_exact_levels(E, eng, vol):
 def test_start_fade_applies_start_levels(E, eng, vol):
     eng.start_fade([("local", 0, 100)], 8, now=0)
     assert vol.last["local"] == 0
+
+
+def test_new_engine_has_no_fade(eng):
+    assert eng.fade is None
+
+
+def test_fade_step_without_fade_is_done(eng, vol):
+    assert eng.fade_step(10.0) is True and vol.last == {}

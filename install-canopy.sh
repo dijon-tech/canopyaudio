@@ -1929,6 +1929,7 @@ class Engine:
         self.playing = True if b == "always" else (False if b == "stopped" else self.config.data["playing"])
         self.ytdlp_updating = False
         self.paused = False
+        self.fade = None
         self.paused_at = 0.0
         self.audio_error = ""
         self.vol_lock = threading.Lock()
@@ -2730,8 +2731,6 @@ class Engine:
             except Exception as e:
                 event("error", f"command error: {e}")
             try:
-                if self.fade:
-                    self.fade_step(time.time())
                 self.tick()
             except Exception as e:
                 event("error", f"loop error: {e}")
@@ -2748,7 +2747,7 @@ class Engine:
         """Apply the current fade level; True (and fade cleared) once it has finished."""
         f = self.fade
         if f is None:
-            return True
+            return True                  # True = no fade pending
         done = now >= f.start + f.seconds
         frac = 1.0 if done or f.seconds <= 0 else (now - f.start) / f.seconds
         for key, v0, v1 in f.parts:
