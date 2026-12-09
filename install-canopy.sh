@@ -25,7 +25,7 @@ APP_DIR=/opt/streamer
 DATA_DIR=/var/lib/streamer
 MUSIC_DIR=/srv/music
 SVC_USER=streamer
-CANOPY_VERSION="3.4.1"
+CANOPY_VERSION="26.12.0901-test.1"
 CANOPY_REPO="${CANOPY_REPO:-dijon-tech/canopyaudio}"
 
 log()  { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
