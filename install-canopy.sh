@@ -2271,7 +2271,7 @@ class Engine:
         o = self.outage
         k = o.ret_key
         try:
-            self.sources[k].resume()                # still at volume 0
+            self.sources[k].resume(paused_for=now - o.ret_ready_at)   # still at volume 0
         except Exception as e:
             self._outage_return_failed(now, f"resume failed: {e}")
             return False

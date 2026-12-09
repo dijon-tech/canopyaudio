@@ -555,3 +555,20 @@ def test_local_dies_while_returning_hands_back(sim):
     sim.run(4)
     assert sim.eng.current == "spotify" and sim.vol("spotify") == 100 and sim.eng.outage.phase == "none"
     assert "local" not in sim.eng.cooldown
+
+
+def test_hand_back_resumes_with_paused_for(sim):
+    sim.eng.config.data["priority"] = ["radio", "spotify", "pandora", "ytmusic", "local"]
+    sim.offline_on_local("radio"); sim.local_song(remaining=500)
+    sim.net_up(); sim.run(61)
+    assert sim.eng.outage.phase == "returning" and sim.eng.outage.ret_key == "radio"
+    radio, got = sim.src("radio"), []
+    real_resume = radio.resume
+
+    def resume(paused_for=0):
+        got.append(paused_for)
+        real_resume(paused_for)
+    radio.resume = resume
+    sim.run(200); sim.local_song(remaining=0.5); sim.run(4)
+    assert sim.eng.current == "radio" and sim.eng.outage.phase == "none"
+    assert len(got) == 1 and 199 <= got[0] <= 202
