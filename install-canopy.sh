@@ -2869,13 +2869,20 @@ class Engine:
             allowed = {"device_name": str, "boot_behavior": str, "silence_timeout": int,
                        "silence_threshold": int, "startup_grace": int, "retry_minutes": int,
                        "cooldown_seconds": int, "cast_grace_seconds": int, "radio_art_lookup": bool,
-                       "update_channel": str, "update_daily_check": bool}
+                       "update_channel": str, "update_daily_check": bool,
+                       "outage_enabled": bool, "outage_check_seconds": int, "outage_stable_seconds": int,
+                       "outage_fade_seconds": int, "outage_buffer_margin": int,
+                       "outage_fadein_seconds": int, "outage_return_fade_seconds": int}
             with cfg.lock:
                 old_name = cfg.data["device_name"]
                 for k, t in allowed.items():
                     if k in cmd["settings"]:
                         cfg.data[k] = t(cmd["settings"][k])
                 cfg.data["cast_grace_seconds"] = min(120, max(3, cfg.data["cast_grace_seconds"]))
+                for k, lo, hi in (("outage_check_seconds", 2, 60), ("outage_stable_seconds", 10, 600),
+                                  ("outage_fade_seconds", 1, 30), ("outage_buffer_margin", 3, 60),
+                                  ("outage_fadein_seconds", 1, 30), ("outage_return_fade_seconds", 1, 30)):
+                    cfg.data[k] = min(hi, max(lo, cfg.data[k]))
                 if cfg.data["update_channel"] not in ("stable", "test"):
                     cfg.data["update_channel"] = "stable"
                 if cfg.data["boot_behavior"] not in ("always", "resume", "stopped"):
@@ -3035,7 +3042,14 @@ class Engine:
             "settings": {k: cfg[k] for k in ("device_name", "boot_behavior", "silence_timeout",
                                              "silence_threshold", "startup_grace", "retry_minutes",
                                              "cooldown_seconds", "sink", "cast_grace_seconds",
-                                             "radio_art_lookup", "update_channel", "update_daily_check")},
+                                             "radio_art_lookup", "update_channel", "update_daily_check",
+                                             "outage_enabled", "outage_check_seconds",
+                                             "outage_stable_seconds", "outage_fade_seconds",
+                                             "outage_buffer_margin", "outage_fadein_seconds",
+                                             "outage_return_fade_seconds")},
+            "outage": {"phase": self.outage.phase, "online": self.net.online,
+                       "since": int(now - self.outage.since) if self.outage.phase != "none" else 0,
+                       "returning_to": SOURCE_LABELS.get(self.outage.ret_key), "enabled": bool(cfg["outage_enabled"])},
             "events": list(EVENTS)[-15:][::-1],
             "cast": self.cast_status(now),
             "airplay": {"available": self.airplay.available(), "password_set": bool(self.airplay.password()),
@@ -4968,6 +4982,11 @@ def settings():
                       "cooldown_seconds"):
                 s[k] = int(f[k])
             s["cast_grace_seconds"] = min(120, max(3, int(f.get("cast_grace_seconds", 10))))
+            for k, lo, hi in (("outage_check_seconds", 2, 60), ("outage_stable_seconds", 10, 600),
+                              ("outage_fade_seconds", 1, 30), ("outage_buffer_margin", 3, 60),
+                              ("outage_fadein_seconds", 1, 30), ("outage_return_fade_seconds", 1, 30)):
+                s[k] = min(hi, max(lo, int(f[k])))
+            s["outage_enabled"] = f.get("outage_enabled") == "on"
             s["radio_art_lookup"] = f.get("radio_art_lookup") == "on"
             s["update_daily_check"] = f.get("update_daily_check") == "on"
         except (KeyError, ValueError):
@@ -5775,6 +5794,7 @@ cat > /opt/streamer/templates/dashboard.html <<'STREAMER_EOF_DASHBOARD_HTML'
   <div><b id="cast-who"></b><div id="cast-what" class="small mut"></div></div>
   <button type="button" onclick="castStop(this)">Stop cast</button>
 </div>
+<div id="outage-note" class="small mut" role="status" hidden></div>
 
 <section class="np" aria-label="Now playing">
   <div class="np-art">
@@ -5869,9 +5889,17 @@ function renderCast(c){
   document.getElementById('cast-who').textContent='Casting from '+(c.device||'a phone')+' over '+(c.kind==='bluetooth'?'Bluetooth':'AirPlay');
   const t=c.track&&(c.track.title||c.track.artist)?[c.track.title,c.track.artist].filter(Boolean).join(' — '):'';
   document.getElementById('cast-what').textContent=c.grace_left!=null?('Cast ended. The music comes back in '+c.grace_left+' s.'):t}
+const OUTAGE_COPY={riding:'Internet down — switching to offline music soon',fading:'Internet down — playing offline music',
+  on_local:'Internet down — playing offline music',waiting:'Internet down — waiting to resume'};
+function renderOutage(o){
+  const n=document.getElementById('outage-note');
+  let t=o?OUTAGE_COPY[o.phase]:'';
+  if(o&&o.phase==='returning')t='Internet back — returning to '+(o.returning_to||'your music')+' after this song';
+  n.textContent=t||'';n.hidden=!t}
 function render(st){
   ST=st;
   renderCast(st.cast);
+  renderOutage(st.outage);
   if(st.error){document.getElementById('np-src').textContent='The playback engine isn\'t answering';document.getElementById('np-dot').className='dot bad';return}
   const live=st.cast&&st.cast.active;
   const src=st.sources.find(x=>x.key===st.current);
@@ -7024,6 +7052,13 @@ cat > /opt/streamer/templates/settings.html <<'STREAMER_EOF_SETTINGS_HTML'
     <div><label>Retry higher-priority source every (minutes)</label><input type="number" min="1" max="1440" name="retry_minutes" value="{{ s.retry_minutes }}"></div>
     <div><label>Skip a failed source for (seconds)</label><input type="number" min="10" max="3600" name="cooldown_seconds" value="{{ s.cooldown_seconds }}"></div>
     <div><label>Resume after a cast (seconds)</label><input type="number" min="3" max="120" name="cast_grace_seconds" value="{{ s.cast_grace_seconds or 10 }}"></div>
+    <div><label><input type="checkbox" name="outage_enabled" {{ 'checked' if s.outage_enabled is not defined or s.outage_enabled }}> Fade to offline music when the internet drops</label></div>
+    <div><label>Check the internet every (seconds)</label><input type="number" min="2" max="60" name="outage_check_seconds" value="{{ s.outage_check_seconds or 5 }}"></div>
+    <div><label>Internet must be back for (seconds) before returning</label><input type="number" min="10" max="600" name="outage_stable_seconds" value="{{ s.outage_stable_seconds or 60 }}"></div>
+    <div><label>Crossfade length (seconds)</label><input type="number" min="1" max="30" name="outage_fade_seconds" value="{{ s.outage_fade_seconds or 5 }}"></div>
+    <div><label>Start the fade with this much buffered audio left (seconds)</label><input type="number" min="3" max="60" name="outage_buffer_margin" value="{{ s.outage_buffer_margin or 10 }}"></div>
+    <div><label>Fade in after silence (seconds)</label><input type="number" min="1" max="30" name="outage_fadein_seconds" value="{{ s.outage_fadein_seconds or 8 }}"></div>
+    <div><label>Fade in when returning (seconds)</label><input type="number" min="1" max="30" name="outage_return_fade_seconds" value="{{ s.outage_return_fade_seconds or 3 }}"></div>
     <div><label><input type="checkbox" name="radio_art_lookup" {{ 'checked' if s.radio_art_lookup is not defined or s.radio_art_lookup }}> Look up album art for radio songs</label>
       <div class="small mut">Sends the artist and song name to Apple's iTunes search to find the cover.</div></div>
     <div><label><input type="checkbox" name="update_daily_check" {{ 'checked' if s.update_daily_check is not defined or s.update_daily_check }}> Check for updates once a day</label>
