@@ -1,8 +1,9 @@
 import socket
+import time
 
 
 def test_up_if_any_target_answers(E, cfg):
-    nw = E.NetWatch(lambda: cfg(), connect=lambda h, p, t: h == "8.8.8.8" or h == "1.1.1.1")
+    nw = E.NetWatch(lambda: cfg(), connect=lambda h, p, t: h == "8.8.8.8")
     assert nw.check_once() is True and nw.online is True
 
 
@@ -90,3 +91,18 @@ def test_targets_parsed_host_port(E, cfg):
                     connect=lambda h, p, t: seen.append((h, p, t)) or False)
     nw.check_once()
     assert sorted(seen) == [("1.2.3.4", 53, 3.0), ("a.example", 443, 3.0)]
+
+
+def test_round_is_bounded_when_a_target_hangs(E, cfg, monkeypatch):
+    monkeypatch.setattr(E.NetWatch, "WAIT_BOUND", 0.2)
+
+    def connect(h, p, t):
+        if h == "slow.example":
+            time.sleep(1.5)     # e.g. a blocked DNS lookup
+            return True
+        return False
+    nw = E.NetWatch(lambda: cfg(outage_targets=["slow.example:443", "1.2.3.4:53"]), connect=connect)
+    t0 = time.monotonic()
+    assert nw.check_once() is False
+    assert time.monotonic() - t0 < 1.0
+    assert nw.online is False

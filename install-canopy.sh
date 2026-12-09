@@ -386,6 +386,7 @@ import time
 import urllib.parse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
 from copy import deepcopy
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1767,6 +1768,7 @@ class NetWatch:
     """Internet reachability: a round succeeds if any target accepts a TCP connection."""
 
     CONNECT_TIMEOUT = 3.0
+    WAIT_BOUND = CONNECT_TIMEOUT + 1   # hard cap on one round (covers slow DNS)
 
     def __init__(self, cfg_fn, connect=None, clock=time.time):
         self.cfg_fn = cfg_fn
@@ -1800,13 +1802,19 @@ class NetWatch:
         targets = self._targets()
         ok = False
         if targets:
-            with ThreadPoolExecutor(max_workers=len(targets)) as ex:
+            # create_connection's timeout does not cover DNS resolution, so bound the whole
+            # round here; a target still running when the bound expires counts as failed.
+            ex = ThreadPoolExecutor(max_workers=len(targets))
+            try:
                 futs = [ex.submit(self.connect, h, p, self.CONNECT_TIMEOUT) for h, p in targets]
-                for f in futs:
+                done, _ = futures_wait(futs, timeout=self.WAIT_BOUND)
+                for f in done:
                     try:
                         ok = bool(f.result()) or ok
                     except Exception:
                         pass
+            finally:
+                ex.shutdown(wait=False)
         now = self.clock()
         self.last_check = now
         if ok:
