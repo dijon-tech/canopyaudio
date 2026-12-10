@@ -2524,8 +2524,9 @@ class Engine:
             return self.outage_tick(now)
         if self.paused:
             return False
-        if self.ads.phase in BREAK_PHASES:          # an ad break owns the volume; its gap_out hands over
-            return False
+        if self.ads.phase in BREAK_PHASES or (self.ads.phase == "restore" and self.ads.src == o.stream):
+            return False                            # the break owns the volume until its fade-up ends
+
         src = self.sources[o.stream]
         buf = src.buffer_seconds()
         silent_for = now - max(self.monitor.last_sound, o.since)
@@ -2753,6 +2754,18 @@ class Engine:
         else:
             self._ads_phase("restore", now)
 
+    @staticmethod
+    def _ad_ok(it):
+        """A well-formed ads_items entry (what AdPicker needs)."""
+        return (isinstance(it, dict) and isinstance(it.get("pos"), (int, float))
+                and not isinstance(it.get("pos"), bool))
+
+    def _ads_split(self, items):
+        """(playable items, names of enabled but malformed items)."""
+        good = {n: it for n, it in items.items() if self._ad_ok(it)}
+        bad = [n for n, it in items.items() if not self._ad_ok(it) and isinstance(it, dict) and it.get("enabled")]
+        return good, bad
+
     def _ad_failed(self, name, why, now):
         """Count a failed ad (when it is still in the list); 3 in a row disable it."""
         event("warning", f"ad failed — {name} ({why})")
@@ -2822,7 +2835,9 @@ class Engine:
             return True
         if a.phase == "gap_in":
             if now - a.t >= c["gap"]:
-                items = c["items"]
+                items, bad = self._ads_split(c["items"])
+                for n in bad:                       # hand-edited garbage: counted, disabled after 3
+                    self._ad_failed(n, "bad ads settings", now)
                 try:
                     name = self.ad_picker.next(items, c["order"], a.last_ad)
                 except Exception as e:              # malformed hand-edited ads_items: skip this break
@@ -2871,10 +2886,12 @@ class Engine:
             if now - a.t >= c["gap"]:
                 src = self.sources[a.src]
                 if self.net_down() and src.needs_internet:
-                    # internet dropped mid-break: nothing to resume; the outage layer fades to
-                    # offline music (or waits) as if the stream had no buffer left
+                    # internet dropped mid-break: nothing to resume. Stop the (paused or muted) stream
+                    # here so the outage layer never fades it from 100; it fades offline music in from
+                    # silence (or waits), as if the stream had had no buffer left
                     self.outage.no_buffer = True
                     a.src_paused = False
+                    self.stop_current()
                     self._ads_done(now)
                     return True
                 if a.src_paused:
@@ -2928,7 +2945,8 @@ class Engine:
             a.music_seconds += max(0.0, min(now - last, AD_MAX_TICK_COUNT))
         if not self.ads_due() or self.outage.phase not in ("none", "on_local"):
             return False
-        if not any(isinstance(it, dict) and it.get("enabled") for it in c["items"].values()):
+        good, bad = self._ads_split(c["items"])
+        if not bad and not any(it.get("enabled") for it in good.values()):
             return False                            # nothing to play: no break, the timer keeps counting
         src = self.sources[self.current]
         if a.due_since is None or a.due_src != self.current:   # newly due, or another source: (re-)arm
@@ -2938,6 +2956,11 @@ class Engine:
             if not ((rem is not None and rem <= AD_SONG_END_SECONDS) or src.track_marker() != a.marker
                     or now - a.due_since >= c["max_wait"]):
                 return False
+        if not any(it.get("enabled") for it in good.values()):
+            for n in bad:                           # only malformed ads: an empty break, no fade
+                self._ad_failed(n, "bad ads settings", now)
+            self._ads_reset(now)
+            return False
         a.src, a.src_paused, a.ad, a.src_started = self.current, False, None, self.started_at
         self.start_fade([(a.src, 100, 0)], c["fade_down"], now)
         self._ads_phase("fading_down", now)

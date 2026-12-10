@@ -370,9 +370,10 @@ def test_garbage_settings_do_not_crash_tick(sim):
 def test_malformed_item_skips_the_break(sim):
     sim.play("pandora")
     sim.ads(timing="interval", items={"a.mp3": {"enabled": True}})     # no pos / trim_db
-    run_until(sim, lambda: sim.eng.ads.phase == "gap_out", limit=80)
-    run_until(sim, lambda: sim.eng.ads.phase == "idle", limit=30)
-    assert sim.adp.played == [] and sim.vol("pandora") == 100 and not sim.src("pandora").paused
+    for _ in range(800):                                 # no break starts for an ad that can't play
+        sim.run(0.1)
+        assert sim.eng.ads.phase == "idle" and sim.eng.fade is None and sim.vol("pandora") == 100
+    assert sim.adp.played == [] and not sim.src("pandora").paused
 
 
 # =========================================================================== Task 5: interruptions, failures
@@ -448,7 +449,7 @@ def test_no_path_leaves_source_muted(sim, abort):
     ABORTS[abort](sim)
     run_until(sim, lambda: settled(sim), limit=10)
     sim.run(10)                                                   # and it stays that way
-    assert settled(sim) and not sim.adp.alive()
+    assert settled(sim) and not sim.adp.alive() and sim.volume_jumps() == 0
     for k, s in sim.sources.items():                              # nothing else left running muted
         if k != sim.eng.current and s.running:
             assert s.paused or s.volume == 100, k
@@ -664,9 +665,26 @@ def test_missing_ad_file_emits_failed_event(E, sim):
 def test_malformed_ad_emits_failed_event(E, sim):
     sim.play("pandora")
     sim.ads(timing="interval", items={"a.mp3": {"enabled": True}})
-    run_until(sim, lambda: sim.eng.ads.phase == "gap_out", limit=80)
-    assert any(m.startswith("ad failed — ") for m in events(E))
-    run_until(sim, lambda: settled(sim), limit=10)
+    run_until(sim, lambda: sim.eng.config.data["ads_items"]["a.mp3"].get("fails") == 1, limit=80)
+    assert [m for m in events(E) if m.startswith("ad failed — a.mp3 (")]
+    assert sim.eng.ads.music_seconds < 2                 # the empty break restarts the timer
+    sim.run(200)                                         # breaks 2 and 3 come due: disabled
+    it = sim.eng.config.data["ads_items"]["a.mp3"]
+    assert it["fails"] == 3 and it["enabled"] is False
+    assert "ad disabled after 3 failures — a.mp3" in events(E)
+    n = len(E.EVENTS)
+    sim.run(600)
+    assert not any(m.startswith("ad ") for m in events(E, n))
+    assert sim.eng.fade is None and sim.vol("pandora") == 100 and sim.adp.played == []
+
+
+def test_malformed_ad_skipped_next_to_good_one(E, sim):
+    sim.play("pandora")
+    sim.ads(timing="interval", items={"a.mp3": {"enabled": True}, "b.mp3": item(pos=1)})
+    one_break(sim)
+    assert sim.adp.played == [("b.mp3", 0)]
+    assert sim.eng.config.data["ads_items"]["a.mp3"]["fails"] == 1
+    assert not any("ads list" in m for m in events(E))
 
 
 def test_source_dies_during_break_fails_over(E, sim):
@@ -754,3 +772,33 @@ def test_song_end_source_change_while_due_rearms(sim):
     sim.src("spotify").marker = "10|y"
     sim.run(1)
     assert sim.eng.ads.phase == "fading_down"
+
+
+# --------------------------------------------------------------------------- no cut-in at full volume
+def test_radio_net_drop_mid_ad_no_full_volume_jump(sim):
+    sim.src("radio").buffer = 30.0
+    in_phase(sim, "playing_ad", key="radio")
+    assert sim.src("radio").running and not sim.src("radio").paused and sim.vol("radio") == 0
+    sim.net_down(); sim.run(5); sim.adp.finish()
+    run_until(sim, lambda: sim.eng.current == "local" and settled(sim), limit=30)
+    assert sim.volume_jumps() == 0 and not sim.src("radio").running and sim.max_ad_overlap() == 0
+
+
+def test_pause_net_drop_resume_no_full_volume_jump(sim):
+    in_phase(sim, "playing_ad", key="spotify")
+    cmd(sim, "pause"); sim.run(5)
+    sim.net_down(); sim.run(5)
+    cmd(sim, "resume")
+    run_until(sim, lambda: sim.eng.current == "local" and settled(sim), limit=30)
+    assert sim.volume_jumps() == 0 and not sim.src("spotify").running
+
+
+def test_restore_offline_with_buffer_no_jump(sim):
+    sim.src("pandora").buffer = 60.0
+    in_phase(sim, "playing_ad")
+    cmd(sim, "pause"); sim.run(5)
+    sim.net_down(); sim.run(5)
+    cmd(sim, "resume"); sim.run(40)
+    assert sim.volume_jumps() == 0
+    run_until(sim, lambda: sim.eng.current == "local" and settled(sim), limit=60)
+    assert sim.volume_jumps() == 0

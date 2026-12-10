@@ -35,6 +35,7 @@ class FakeSource:
         self.prechecks = 0
         self.nexts = 0                   # next() calls (song skips)
         self.resumes = 0                 # resume() calls
+        self.jumps = 0                   # set_volume steps from <=5 to >=50 while running unpaused
         self.remaining = None            # song_remaining(): seconds left in the song (None = unknown)
         self.marker = None               # track_marker(): changes when the song changes (None = unknown)
 
@@ -58,6 +59,8 @@ class FakeSource:
         return self.running
 
     def set_volume(self, pct):
+        if self.running and not self.paused and self.volume is not None and self.volume <= 5 and pct >= 50:
+            self.jumps += 1              # an audible source cut in near full volume in one step
         self.volume = pct
 
     def buffer_seconds(self):
@@ -270,6 +273,9 @@ class Sim:
                 self.longest_overlap = max(self.longest_overlap, self.overlap_run)
             else:
                 self.overlap_run = 0.0
+
+    def volume_jumps(self):
+        return sum(s.jumps for s in self.sources.values())
 
     def max_silence(self):
         return self.longest_silence
