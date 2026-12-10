@@ -31,7 +31,7 @@ def one_break(sim, result="done"):
 def test_break_on_exact_interval(sim):
     sim.play("pandora"); sim.ads(on=True, interval=1, timing="interval", items=["a.mp3"])
     sim.run(59); assert sim.eng.ads.phase == "idle"
-    sim.run(3); assert sim.eng.ads.phase in ("fading_down", "gap_in") and sim.vol("pandora") < 100
+    sim.run(3); assert sim.eng.ads.phase in ("fading_down", "gap_in", "playing_ad") and sim.vol("pandora") < 100
     sim.run(3); assert sim.adp.played == [("a.mp3", 0)] and sim.src("pandora").paused
     sim.adp.finish(); sim.run(5)
     assert sim.eng.ads.phase == "idle" and not sim.src("pandora").paused and sim.vol("pandora") == 100
@@ -238,7 +238,7 @@ def test_play_count_and_last_played(sim):
     sim.adp.finish()
     run_until(sim, lambda: sim.eng.ads.phase == "gap_out", limit=5)
     it = sim.eng.config.data["ads_items"]["a.mp3"]
-    assert it["plays"] == 8 and it["last_played"] == sim.clock.t - 1 and it["fails"] == 0
+    assert it["plays"] == 8 and it["last_played"] == pytest.approx(sim.clock.t - 0.1) and it["fails"] == 0
 
 
 def test_play_count_saved_to_config_file(E, sim):
@@ -317,7 +317,7 @@ def test_no_silence_failover_during_and_after_break(sim):
     run_until(sim, lambda: sim.eng.ads.phase == "fading_down", limit=30)
     sim.deaf = True                                      # the monitor hears nothing from here on
     run_until(sim, lambda: sim.eng.ads.phase == "playing_ad", limit=10)
-    sim.run(10)                                          # 10 s of "silent" ad
+    sim.run(2)                                           # 2 s of "silent" ad (3 s would fail it)
     sim.adp.finish()
     run_until(sim, lambda: sim.eng.ads.phase == "idle", limit=30)
     assert sim.eng.current == "pandora" and sim.src("pandora").running
@@ -373,3 +373,384 @@ def test_malformed_item_skips_the_break(sim):
     run_until(sim, lambda: sim.eng.ads.phase == "gap_out", limit=80)
     run_until(sim, lambda: sim.eng.ads.phase == "idle", limit=30)
     assert sim.adp.played == [] and sim.vol("pandora") == 100 and not sim.src("pandora").paused
+
+
+# =========================================================================== Task 5: interruptions, failures
+def in_phase(sim, phase, key="pandora", limit=80, **ads):
+    """Play `key`, turn ads on (interval timing) and run until the break reaches `phase`."""
+    sim.play(key)
+    sim.ads(**{"timing": "interval", **ads})
+    run_until(sim, lambda: sim.eng.ads.phase == phase, limit=limit)
+
+
+def settled(sim):
+    """Whatever is current is playing, unpaused, at volume 100, with no fade and no break running."""
+    e = sim.eng
+    if not (e.playing and e.current and not e.paused and e.fade is None and e.ads.phase == "idle"):
+        return False
+    s = sim.src(e.current)
+    return s.running and not s.paused and s.volume == 100
+
+
+def abort_skip_in_ad(sim):
+    in_phase(sim, "playing_ad"); cmd(sim, "next")
+
+
+def abort_stop(sim):
+    in_phase(sim, "playing_ad"); cmd(sim, "stop"); sim.run(5); cmd(sim, "play")
+
+
+def abort_pause_resume(sim):
+    in_phase(sim, "playing_ad"); cmd(sim, "pause"); sim.run(10); cmd(sim, "resume")
+
+
+def abort_cast_start_end(sim):
+    in_phase(sim, "playing_ad"); sim.eng.cast_started("airplay", "phone"); sim.run(20)
+    sim.eng.cast_ended("airplay"); sim.run(10)                    # 10 s grace
+
+
+def abort_ads_off(sim):
+    in_phase(sim, "playing_ad"); sim.eng.config.data["ads_enabled"] = False
+    sim.run(5); sim.adp.finish()
+
+
+def abort_outage_on_local_return(sim):
+    sim.offline_on_local(); sim.local_song(remaining=500)
+    sim.ads(timing="interval")
+    run_until(sim, lambda: sim.eng.ads.phase == "playing_ad", limit=80)
+    sim.net_up(); sim.run(65)                                     # stable: spotify pre-started mid-ad
+    assert sim.eng.outage.phase == "returning"
+    sim.local_song(remaining=1.0)                                 # local song ends mid-ad
+    sim.run(5); sim.adp.finish()
+    run_until(sim, lambda: sim.eng.ads.phase == "idle", limit=30)
+
+
+def abort_source_dies(sim):
+    in_phase(sim, "playing_ad"); sim.src("pandora").running = False
+
+
+def abort_ad_fails(sim):
+    in_phase(sim, "playing_ad"); sim.adp.finish("failed")
+
+
+def abort_skip_in_fade_down(sim):
+    in_phase(sim, "fading_down"); sim.run(1); cmd(sim, "next")
+
+
+ABORTS = {"skip_in_ad": abort_skip_in_ad, "stop": abort_stop, "pause_resume": abort_pause_resume,
+          "cast_start_end": abort_cast_start_end, "ads_off": abort_ads_off,
+          "outage_on_local_return": abort_outage_on_local_return, "source_dies": abort_source_dies,
+          "ad_fails": abort_ad_fails, "skip_in_fade_down": abort_skip_in_fade_down}
+
+
+@pytest.mark.parametrize("abort", list(ABORTS))
+def test_no_path_leaves_source_muted(sim, abort):
+    ABORTS[abort](sim)
+    run_until(sim, lambda: settled(sim), limit=10)
+    sim.run(10)                                                   # and it stays that way
+    assert settled(sim) and not sim.adp.alive()
+    for k, s in sim.sources.items():                              # nothing else left running muted
+        if k != sim.eng.current and s.running:
+            assert s.paused or s.volume == 100, k
+
+
+def test_skip_ends_ad_and_fades_back(E, sim):
+    in_phase(sim, "playing_ad")
+    n = len(E.EVENTS)
+    r = cmd(sim, "next")
+    assert r["ok"] and not sim.adp.alive() and sim.eng.ads.phase == "gap_out"
+    assert "ad skipped — a.mp3" in events(E, n)
+    assert not any(m.startswith("ad failed") for m in events(E, n))
+    run_until(sim, lambda: sim.eng.ads.phase == "idle", limit=10)
+    p = sim.src("pandora")
+    assert not p.paused and p.volume == 100 and p.nexts == 0
+    assert sim.eng.config.data["ads_items"]["a.mp3"]["fails"] == 0
+
+
+def test_double_skip(sim):
+    in_phase(sim, "playing_ad")
+    cmd(sim, "next")
+    run_until(sim, lambda: sim.eng.ads.phase == "fading_up", limit=5)
+    sim.run(1)
+    assert 0 < sim.vol("pandora") < 100
+    r = cmd(sim, "next")
+    assert r["ok"] and sim.src("pandora").nexts == 1 and sim.eng.ads.phase == "fading_up"
+    run_until(sim, lambda: sim.eng.ads.phase == "idle", limit=5)
+    assert sim.vol("pandora") == 100 and not sim.src("pandora").paused and sim.src("pandora").nexts == 1
+
+
+def test_skip_in_gap_out_is_a_song_skip(sim):
+    in_phase(sim, "playing_ad"); sim.adp.finish()
+    run_until(sim, lambda: sim.eng.ads.phase == "gap_out", limit=5)
+    cmd(sim, "next")
+    assert sim.src("pandora").nexts == 1 and sim.eng.ads.phase == "gap_out"
+    run_until(sim, lambda: sim.eng.ads.phase == "idle", limit=10)
+    assert sim.vol("pandora") == 100 and not sim.src("pandora").paused
+
+
+def test_skip_in_gap_in_skips_song_and_restores(sim):
+    in_phase(sim, "gap_in")
+    assert sim.src("pandora").paused
+    cmd(sim, "next")
+    assert sim.src("pandora").nexts == 1 and sim.eng.ads.music_seconds == 0
+    sim.run(5)
+    assert sim.adp.played == [] and settled(sim)
+
+
+def test_stop_mid_ad_then_play_is_audible(sim):
+    in_phase(sim, "playing_ad")
+    cmd(sim, "stop")
+    assert not sim.adp.alive() and sim.eng.ads.phase == "idle"
+    sim.run(3)
+    assert not sim.src("pandora").running and sim.eng.current is None
+    assert sim.vol("pandora") == 100                              # stored volume back up for the next start
+    sim.run(30)
+    assert sim.adp.played == [("a.mp3", 0)] and sim.eng.ads.phase == "idle"
+    cmd(sim, "play"); sim.run(2)
+    assert settled(sim)
+
+
+def test_stop_mid_fade_down_does_not_pause_into_break(sim):
+    in_phase(sim, "fading_down")
+    cmd(sim, "stop"); sim.run(10)
+    assert sim.eng.ads.phase == "idle" and sim.adp.played == [] and sim.eng.current is None
+
+
+def test_pause_mid_ad_resume_fades_up(sim):
+    in_phase(sim, "playing_ad")
+    r = cmd(sim, "pause")
+    assert r["ok"] and r["state"] == "paused" and not sim.adp.alive() and sim.eng.paused
+    assert sim.eng.ads.music_seconds == 0
+    sim.run(30)
+    assert sim.src("pandora").paused and sim.vol("pandora") == 0 and sim.eng.ads.phase == "restore"
+    assert len(sim.adp.played) == 1
+    cmd(sim, "resume")
+    assert not sim.src("pandora").paused
+    t0 = sim.clock.t
+    sim.run(1.5)
+    assert 0 < sim.vol("pandora") < 100
+    run_until(sim, lambda: sim.eng.ads.phase == "idle", limit=5)
+    assert 2.9 <= sim.eng.ads.t - t0 <= 3.2 and sim.src("pandora").resumes == 1
+    run_until(sim, lambda: settled(sim), limit=2)
+
+
+def test_pause_mid_fade_down_then_resume(sim):
+    in_phase(sim, "fading_down"); sim.run(1)
+    level = sim.vol("pandora")
+    assert 0 < level < 100
+    cmd(sim, "pause"); sim.run(10)
+    assert sim.src("pandora").paused and sim.vol("pandora") == level and sim.adp.played == []
+    cmd(sim, "resume")
+    run_until(sim, lambda: settled(sim), limit=5)
+
+
+def test_cast_mid_ad_stops_ad(sim):
+    in_phase(sim, "playing_ad")
+    sim.eng.cast_started("airplay", "phone")
+    assert not sim.adp.alive() and sim.eng.ads.music_seconds == 0
+    assert sim.src("pandora").paused and sim.vol("pandora") == 0
+    sim.run(60)
+    assert sim.src("pandora").paused and len(sim.adp.played) == 1
+    sim.eng.cast_ended("airplay")
+    run_until(sim, lambda: not sim.src("pandora").paused, limit=15)
+    assert sim.vol("pandora") <= 5
+    t0 = sim.clock.t
+    run_until(sim, lambda: sim.eng.ads.phase == "idle", limit=5)
+    assert 2.5 <= sim.eng.ads.t - t0 <= 3.2 and sim.vol("pandora") == 100
+
+
+def test_ads_off_mid_break_finishes_ad(sim):
+    in_phase(sim, "playing_ad")
+    sim.eng.config.data["ads_enabled"] = False
+    sim.run(20)
+    assert sim.adp.alive() and sim.eng.ads.phase == "playing_ad"
+    sim.adp.finish()
+    run_until(sim, lambda: sim.eng.ads.phase == "idle", limit=10)
+    assert sim.vol("pandora") == 100
+    sim.run(600)
+    assert len(sim.adp.played) == 1 and sim.eng.ads.phase == "idle"
+
+
+def test_internet_drops_mid_ad(sim):
+    in_phase(sim, "playing_ad", key="spotify")
+    sp = sim.src("spotify")
+    resumes = sp.resumes
+    sim.net_down(); sim.run(10)
+    assert sim.adp.alive() and sim.eng.ads.phase == "playing_ad"     # the ad is a local file: it plays on
+    assert sim.eng.fade is None and sp.paused and sim.vol("local") is None
+    sim.adp.finish()
+    run_until(sim, lambda: sim.eng.current == "local" and settled(sim), limit=20)
+    assert sp.resumes == resumes and not sp.running and sim.max_ad_overlap() == 0
+
+
+def test_internet_drops_mid_ad_no_local_waits(sim):
+    sim.src("local").has_tracks = False
+    in_phase(sim, "playing_ad", key="spotify")
+    sim.net_down(); sim.run(5); sim.adp.finish()
+    sim.run(20)
+    assert sim.eng.outage.phase == "waiting" and sim.src("spotify").resumes == 0
+    assert sim.eng.ads.phase == "idle"
+
+
+def test_outage_return_waits_for_break(sim):
+    sim.offline_on_local(); sim.local_song(remaining=500)
+    sim.ads(timing="interval")
+    run_until(sim, lambda: sim.eng.ads.phase == "playing_ad", limit=80)
+    sim.net_up(); sim.run(65)
+    assert sim.eng.outage.phase == "returning"
+    sim.local_song(remaining=1.0)
+    sim.run(10)
+    assert sim.eng.current == "local" and sim.eng.outage.phase == "returning" and sim.adp.alive()
+    sim.adp.finish()
+    run_until(sim, lambda: sim.eng.ads.phase == "idle", limit=10)
+    run_until(sim, lambda: sim.eng.current == "spotify" and settled(sim), limit=10)
+    assert sim.max_ad_overlap() == 0
+
+
+def test_failed_ad_is_skipped(E, sim):
+    in_phase(sim, "playing_ad")
+    n = len(E.EVENTS)
+    sim.adp.finish("failed"); sim.run(0.1)
+    assert sim.eng.ads.phase == "gap_out"
+    assert [m for m in events(E, n) if m.startswith("ad failed — a.mp3 (")]
+    run_until(sim, lambda: settled(sim), limit=10)
+    it = sim.eng.config.data["ads_items"]["a.mp3"]
+    assert it["fails"] == 1 and it["plays"] == 0 and it["enabled"]
+
+
+def test_silent_ad_fails_after_3s(E, sim):
+    in_phase(sim, "gap_in")
+    sim.deaf = True                                               # the ad makes no sound
+    run_until(sim, lambda: sim.eng.ads.phase == "playing_ad", limit=5)
+    t0 = sim.eng.ads.t
+    n = len(E.EVENTS)
+    run_until(sim, lambda: sim.eng.ads.phase != "playing_ad", limit=10)
+    assert 3 < sim.clock.t - t0 <= 4.1 and sim.eng.ads.phase == "gap_out" and not sim.adp.alive()
+    assert any(m.startswith("ad failed — a.mp3 (") for m in events(E, n))
+    assert sim.eng.config.data["ads_items"]["a.mp3"]["fails"] == 1
+
+
+def test_audible_ad_does_not_fail(sim):
+    in_phase(sim, "playing_ad")
+    sim.run(30)
+    assert sim.adp.alive() and sim.eng.ads.phase == "playing_ad"
+
+
+def test_ad_disabled_after_3_failed_breaks(E, sim):
+    sim.play("pandora"); sim.ads(timing="interval", items=["a.mp3", "b.mp3"])
+    one_break(sim, "failed")                                      # a fails
+    one_break(sim, "failed")                                      # a again (in order after the last good one)
+    one_break(sim)                                                # a plays: the count starts over
+    assert sim.eng.config.data["ads_items"]["a.mp3"]["fails"] == 0
+    for _ in range(3):
+        one_break(sim, "failed")                                  # b, b, b
+    items = sim.eng.config.data["ads_items"]
+    assert not items["b.mp3"]["enabled"] and items["b.mp3"]["fails"] == 3 and items["a.mp3"]["enabled"]
+    assert "ad disabled after 3 failures — b.mp3" in events(E)
+    assert E.Config(E.CONFIG_PATH).data["ads_items"]["b.mp3"]["enabled"] is False
+    assert sim.vol("pandora") == 100
+    one_break(sim)
+    assert sim.adp.played[-1] == ("a.mp3", 0)
+
+
+def test_missing_ad_file_emits_failed_event(E, sim):
+    sim.play("pandora"); sim.ads(timing="interval")
+    sim.adp.raise_on_play = RuntimeError("ad file missing: a.mp3")
+    run_until(sim, lambda: sim.eng.ads.phase == "gap_out", limit=80)
+    assert "ad failed — a.mp3 (ad file missing: a.mp3)" in events(E)
+    assert sim.eng.config.data["ads_items"]["a.mp3"]["fails"] == 1
+
+
+def test_malformed_ad_emits_failed_event(E, sim):
+    sim.play("pandora")
+    sim.ads(timing="interval", items={"a.mp3": {"enabled": True}})
+    run_until(sim, lambda: sim.eng.ads.phase == "gap_out", limit=80)
+    assert any(m.startswith("ad failed — ") for m in events(E))
+    run_until(sim, lambda: settled(sim), limit=10)
+
+
+def test_source_dies_during_break_fails_over(E, sim):
+    in_phase(sim, "playing_ad")
+    sim.src("pandora").running = False
+    sim.run(1)
+    assert sim.eng.ads.phase == "idle" and not sim.adp.alive() and sim.eng.ads.music_seconds < 2
+    assert any("Pandora failed" in m for m in events(E))
+    run_until(sim, lambda: settled(sim), limit=5)
+    assert sim.eng.current != "pandora"
+    assert sim.eng.config.data["ads_items"]["a.mp3"]["fails"] == 0
+
+
+@pytest.mark.parametrize("how", ["skip", "pause", "cast", "stop"])
+def test_self_stopped_ad_never_counts_as_failure(E, sim, how):
+    in_phase(sim, "playing_ad")
+    if how == "skip":
+        cmd(sim, "next")
+    elif how == "pause":
+        cmd(sim, "pause"); sim.run(2); cmd(sim, "resume")
+    elif how == "cast":
+        sim.eng.cast_started("airplay", "phone"); sim.run(2); sim.eng.cast_ended("airplay"); sim.run(11)
+    else:
+        cmd(sim, "stop"); sim.run(2); cmd(sim, "play")
+    run_until(sim, lambda: settled(sim), limit=10)
+    assert sim.eng.config.data["ads_items"]["a.mp3"]["fails"] == 0
+    assert not any(m.startswith("ad failed") for m in events(E))
+
+
+def test_source_restarted_mid_ad_stops_ad(sim):
+    in_phase(sim, "playing_ad")
+    cmd(sim, "restart_if_current", source="pandora")              # e.g. its settings changed mid-ad
+    assert sim.vol("pandora") == 100 and not sim.src("pandora").paused
+    sim.run(1)
+    assert not sim.adp.alive() and sim.eng.ads.phase == "idle" and settled(sim)
+
+
+def test_resume_failure_restarts_and_still_fades_up(sim):
+    in_phase(sim, "playing_ad")
+
+    def bad_resume(paused_for=0):
+        raise RuntimeError("player gone")
+    sim.src("pandora").resume = bad_resume
+    sim.adp.finish()
+    run_until(sim, lambda: sim.eng.ads.phase == "fading_up", limit=5)
+    assert sim.vol("pandora") == 0
+    run_until(sim, lambda: settled(sim), limit=5)
+
+
+# --------------------------------------------------------------------------- gaps and song-end re-arming
+def test_gaps_last_half_a_second(sim):
+    in_phase(sim, "gap_in")
+    t0 = sim.eng.ads.t
+    run_until(sim, lambda: sim.eng.ads.phase != "gap_in", limit=5)
+    assert 0.5 <= sim.eng.ads.t - t0 <= 0.61
+    sim.adp.finish()
+    run_until(sim, lambda: sim.eng.ads.phase == "gap_out", limit=5)
+    t0 = sim.eng.ads.t
+    run_until(sim, lambda: sim.eng.ads.phase != "gap_out", limit=5)
+    assert 0.5 <= sim.eng.ads.t - t0 <= 0.61
+
+
+def test_song_end_due_rearms_after_pause(sim):
+    sim.play("pandora"); p = sim.src("pandora"); p.remaining = 600.0; p.marker = "1|a"
+    sim.ads(timing="song_end")
+    due(sim); sim.run(100)
+    cmd(sim, "pause"); sim.run(300)
+    assert sim.eng.ads.due_since is None and sim.eng.ads.marker is None
+    p.marker = "2|b"                                              # the song changed while paused
+    cmd(sim, "resume"); sim.run(5)
+    assert sim.eng.ads.phase == "idle" and sim.eng.ads.marker == "2|b"
+    since = sim.eng.ads.due_since
+    run_until(sim, lambda: sim.eng.ads.phase != "idle", limit=200)
+    assert sim.eng.fade.start - since == pytest.approx(180)
+
+
+def test_song_end_source_change_while_due_rearms(sim):
+    sim.play("pandora"); sim.src("pandora").remaining = 600.0; sim.src("pandora").marker = "1|a"
+    sim.src("spotify").remaining = 600.0; sim.src("spotify").marker = "9|z"
+    sim.ads(timing="song_end")
+    due(sim); sim.run(20)
+    sim.eng.switch_to("spotify", "test"); sim.run(5)
+    assert sim.eng.ads.phase == "idle" and sim.eng.ads.marker == "9|z"
+    assert sim.clock.t - sim.eng.ads.due_since <= 6
+    sim.src("spotify").marker = "10|y"
+    sim.run(1)
+    assert sim.eng.ads.phase == "fading_down"

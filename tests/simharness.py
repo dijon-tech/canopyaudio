@@ -33,6 +33,8 @@ class FakeSource:
         self.buffer = None
         self.starts = 0
         self.prechecks = 0
+        self.nexts = 0                   # next() calls (song skips)
+        self.resumes = 0                 # resume() calls
         self.remaining = None            # song_remaining(): seconds left in the song (None = unknown)
         self.marker = None               # track_marker(): changes when the song changes (None = unknown)
 
@@ -91,7 +93,12 @@ class FakeSource:
         self.paused = True
 
     def resume(self, paused_for=0):
+        self.resumes += 1
         self.paused = False
+
+    def next(self):
+        self.nexts += 1
+        return "skipped"
 
 
 class FakeLocal(FakeSource):

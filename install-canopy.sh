@@ -1934,12 +1934,15 @@ class AdState:
     last_tick: float | None = None
     due_since: float | None = None   # first tick the break was due (end-of-song cap counts from here)
     marker: str | None = None        # source's track_marker() when the break became due
+    due_src: str | None = None       # the source that marker belongs to (a switch re-arms)
     src: str | None = None           # the music source the break faded down
     src_paused: bool = False         # the break paused it (else it kept running at volume 0, like radio)
+    src_started: float = 0.0         # engine.started_at for src: a restart (at volume 100) ends the break
     ad: str | None = None            # file name of the ad being played
     t: float = 0.0                   # when the current phase began
     quiet_until: float = 0.0         # silence-failover off until then
     last_ad: str | None = None       # the last ad that played through (in-order picks the next one)
+    level: int = 0                   # restore: the volume an aborted break left the source at
 
 
 BREAK_PHASES = {"fading_down", "gap_in", "playing_ad", "gap_out", "fading_up"}
@@ -2296,6 +2299,9 @@ class Engine:
             level = self._outage_release(now)
             if self.current == "local":
                 self.outage = OutageState(phase="on_local", since=now)
+        if self.ads.phase in BREAK_PHASES:          # the cast wins: stop the ad now
+            self.ads_abort(now, "cast")
+            self.ads.src_paused = False             # the cast layer owns the pause from here
         r = {"key": self.current, "paused": self.paused, "playing": self.playing, "mode": None}
         if self.current and not self.paused:
             src = self.sources[self.current]
@@ -2518,6 +2524,8 @@ class Engine:
             return self.outage_tick(now)
         if self.paused:
             return False
+        if self.ads.phase in BREAK_PHASES:          # an ad break owns the volume; its gap_out hands over
+            return False
         src = self.sources[o.stream]
         buf = src.buffer_seconds()
         silent_for = now - max(self.monitor.last_sound, o.since)
@@ -2621,6 +2629,8 @@ class Engine:
             return False
         if self.paused:                             # paused on purpose: hand back after resume
             return False
+        if self.ads.phase in BREAK_PHASES:          # hand back once the break is over
+            return False
         rem, pos = local.song_remaining(), local.track_pos()
         if o.ret_pos is None:                       # position unknown at the pre-start: learn it now
             o.ret_pos = pos
@@ -2705,11 +2715,99 @@ class Engine:
     def _ads_phase(self, phase, now):
         self.ads.phase, self.ads.t = phase, now
 
+    def _ads_reset(self, now):
+        """The break is over (or never happened): restart the interval timer."""
+        a = self.ads
+        a.music_seconds = 0.0
+        a.due_since = a.marker = a.due_src = a.ad = None
+        a.last_tick = now
+
+    def _ads_fade_level(self, now):
+        """The break source's level in the running ads fade (0 when there is none)."""
+        a, f = self.ads, self.fade
+        if f is None:
+            return 0
+        frac = 1.0 if f.seconds <= 0 else min(1.0, max(0.0, (now - f.start) / f.seconds))
+        for k, v0, v1 in f.parts:
+            if k == a.src:
+                return fade_level(v0, v1, frac)
+        return 0
+
+    def ads_abort(self, now, why):
+        """End a break early: stop the ad, drop the ads fade, leave the source as it is (paused or muted)
+        for `restore` to fade up once it plays again. A stopped or vanished source goes straight to idle."""
+        a = self.ads
+        if a.phase not in BREAK_PHASES:
+            return
+        if self.ad_player.alive():
+            self.ad_player.stop()                   # our own stop: never counted as a failure
+        a.level = self._ads_fade_level(now) if a.phase in ("fading_down", "fading_up") else 0
+        if a.phase in ("fading_down", "fading_up"):
+            self.fade = None
+        log.info(f"ad break ended early ({why})")
+        self._ads_reset(now)
+        if (a.src is None or not self.playing or self.current != a.src
+                or not self.sources[a.src].alive()):
+            a.src, a.src_paused = None, False
+            self._ads_phase("idle", now)
+        else:
+            self._ads_phase("restore", now)
+
+    def _ad_failed(self, name, why, now):
+        """Count a failed ad (when it is still in the list); 3 in a row disable it."""
+        event("warning", f"ad failed — {name} ({why})")
+        with self.config.lock:
+            it = self.ads_cfg()["items"].get(name) if isinstance(name, str) else None
+            if not isinstance(it, dict):
+                return
+            it["fails"] = _int_or(it.get("fails"), 0, 0) + 1
+            if it["fails"] >= 3 and it.get("enabled"):
+                it["enabled"] = False
+                event("warning", f"ad disabled after 3 failures — {name}")
+            self.config.save()
+
+    def ads_skip(self, now):
+        """Skip pressed during a break. Returns a reply, or None for a normal song skip."""
+        a = self.ads
+        if a.phase == "playing_ad":
+            self.ad_player.stop()
+            event("info", f"ad skipped — {a.ad}")
+            self._ads_phase("gap_out", now)
+            return {"ok": True, "msg": "ad skipped"}
+        if a.phase in ("fading_down", "gap_in"):
+            self.ads_abort(now, "skip")
+        return None                                 # gap_out / fading_up: the fade carries on
+
+    def _ads_done(self, now):
+        a = self.ads
+        a.quiet_until = now + AD_QUIET_SECONDS
+        self._ads_reset(now)
+        a.src = None
+        self._ads_phase("idle", now)
+
     def ads_tick(self, now):
         """True while an ad break owns playback (tick() must not touch it)."""
         a, c = self.ads, self.ads_cfg()
         if a.phase == "idle":
             return self._ads_idle(now)
+        if a.phase == "restore":
+            return self._ads_restore(now, c)
+        if a.phase not in BREAK_PHASES:
+            return False
+        if not self.playing:                        # stopped some other way: the source is about to stop
+            self.ads_abort(now, "stopped")
+            return False
+        if (self.current != a.src or self.started_at != a.src_started
+                or not self.sources[a.src].alive()):
+            if self.ad_player.alive():
+                self.ad_player.stop()
+            if a.phase in ("fading_down", "fading_up"):
+                self.fade = None
+            log.info("ad break ended: the music source stopped or restarted")
+            self._ads_reset(now)
+            a.src, a.src_paused = None, False
+            self._ads_phase("idle", now)
+            return False                            # normal failover runs this tick
         if a.phase == "fading_down":
             if self.fade_step(now):
                 src = self.sources[a.src]
@@ -2728,15 +2826,17 @@ class Engine:
                 try:
                     name = self.ad_picker.next(items, c["order"], a.last_ad)
                 except Exception as e:              # malformed hand-edited ads_items: skip this break
-                    log.warning(f"ad picker: {e}")
+                    self._ad_failed("ads list", f"bad ads settings: {type(e).__name__} {e}", now)
                     name = None
+                    self._ads_phase("gap_out", now)
+                    return True
                 if name is None:
                     self._ads_phase("gap_out", now)
                     return True
                 try:
                     self.ad_player.play(name, _int_or(items[name].get("trim_db"), 0, -6, 6))
                 except Exception as e:
-                    log.warning(f"ad {name} didn't start: {e}")
+                    self._ad_failed(name, str(e) or type(e).__name__, now)
                     self._ads_phase("gap_out", now)
                     return True
                 a.ad = name
@@ -2745,9 +2845,18 @@ class Engine:
             return True
         if a.phase == "playing_ad":
             res = self.ad_player.result()
-            if res is None:
+            why = None
+            if res == "failed":
+                why = "the player stopped with an error"
+            elif (res is None and self.monitor.available and now - a.t > 3
+                  and self.monitor.last_sound < a.t):
+                why = "no sound for 3 s"
+            if res is None and why is None:
                 return True
-            if res == "done":
+            if why is not None:
+                self.ad_player.stop()
+                self._ad_failed(a.ad, why, now)
+            else:                                   # "done"
                 with self.config.lock:
                     it = self.ads_cfg()["items"].get(a.ad)   # gone if deleted mid-ad
                     if isinstance(it, dict):
@@ -2761,29 +2870,59 @@ class Engine:
         if a.phase == "gap_out":
             if now - a.t >= c["gap"]:
                 src = self.sources[a.src]
+                if self.net_down() and src.needs_internet:
+                    # internet dropped mid-break: nothing to resume; the outage layer fades to
+                    # offline music (or waits) as if the stream had no buffer left
+                    self.outage.no_buffer = True
+                    a.src_paused = False
+                    self._ads_done(now)
+                    return True
                 if a.src_paused:
                     try:
                         src.resume()
                     except Exception as e:
                         self.switch_to(a.src, f"resume after ad failed ({e}), restarting", volume=0)
+                        a.src_started = self.started_at     # our own restart, at volume 0
                     a.src_paused = False
                 self.start_fade([(a.src, 0, 100)], c["fade_up"], now)
                 self._ads_phase("fading_up", now)
             return True
         if a.phase == "fading_up":
             if self.fade_step(now):
-                a.quiet_until = now + AD_QUIET_SECONDS
-                a.music_seconds = 0.0
-                a.due_since = a.marker = a.src = a.ad = None
-                a.last_tick = now
-                self._ads_phase("idle", now)
+                self._ads_done(now)
             return True
         return False
+
+    def _ads_restore(self, now, c):
+        """An aborted break left the source paused or muted: fade it up once it plays again."""
+        a = self.ads
+        k = a.src
+        if (k is None or not self.playing or self.current != k or self.started_at != a.src_started
+                or not self.sources[k].alive()):
+            a.src, a.src_paused = None, False       # stopped, switched or restarted (at 100): nothing to do
+            self._ads_phase("idle", now)
+            return False
+        if self.paused:
+            return False                            # resume fades it up
+        src = self.sources[k]
+        if a.src_paused:                            # skipped in gap_in: the break's pause is still on
+            a.src_paused = False
+            try:
+                src.resume()
+            except Exception as e:
+                self.switch_to(k, f"resume after ad failed ({e}), restarting")
+                a.src = None
+                self._ads_phase("idle", now)
+                return False
+        self.start_fade([(k, a.level, 100)], c["fade_up"], now)
+        self._ads_phase("fading_up", now)
+        return True
 
     def _ads_idle(self, now):
         a, c = self.ads, self.ads_cfg()
         last, a.last_tick = a.last_tick, now
         if not (self.playing and self.current and not self.paused):
+            a.due_since = a.marker = a.due_src = None   # song-end wait starts over once music plays
             return False
         if last is not None:
             a.music_seconds += max(0.0, min(now - last, AD_MAX_TICK_COUNT))
@@ -2792,14 +2931,14 @@ class Engine:
         if not any(isinstance(it, dict) and it.get("enabled") for it in c["items"].values()):
             return False                            # nothing to play: no break, the timer keeps counting
         src = self.sources[self.current]
-        if a.due_since is None:
-            a.due_since, a.marker = now, src.track_marker()
+        if a.due_since is None or a.due_src != self.current:   # newly due, or another source: (re-)arm
+            a.due_since, a.marker, a.due_src = now, src.track_marker(), self.current
         if c["timing"] != "interval":
             rem = src.song_remaining()
             if not ((rem is not None and rem <= AD_SONG_END_SECONDS) or src.track_marker() != a.marker
                     or now - a.due_since >= c["max_wait"]):
                 return False
-        a.src, a.src_paused, a.ad = self.current, False, None
+        a.src, a.src_paused, a.ad, a.src_started = self.current, False, None, self.started_at
         self.start_fade([(a.src, 100, 0)], c["fade_down"], now)
         self._ads_phase("fading_down", now)
         return True
@@ -2992,6 +3131,8 @@ class Engine:
             return {"ok": False, "error": "nothing is playing"}
         if self.paused:
             return {"ok": True, "msg": "already paused", "state": "paused"}
+        if self.ads.phase in BREAK_PHASES:
+            return self._ads_pause(time.time())
         if self.fade is not None and self.outage.phase in ("fading", "fade_back"):
             return self._outage_pause(time.time())
         src = self.sources[self.current]
@@ -3000,6 +3141,21 @@ class Engine:
         except RuntimeError as e:
             return {"ok": False, "error": str(e)}
         self.paused, self.paused_at = True, time.time()
+        event("info", f"{src.label} paused")
+        return {"ok": True, "msg": "paused", "state": "paused"}
+
+    def _ads_pause(self, now):
+        """Pause pressed during a break: stop the ad, keep the source paused; resume fades it up."""
+        a = self.ads
+        src = self.sources[self.current]
+        if not a.src_paused:                        # still running (muted or fading): pause it first
+            try:
+                src.pause()
+            except RuntimeError as e:
+                return {"ok": False, "error": str(e)}
+        self.ads_abort(now, "pause")
+        a.src_paused = False                        # the engine's own pause owns it from here
+        self.paused, self.paused_at = True, now
         event("info", f"{src.label} paused")
         return {"ok": True, "msg": "paused", "state": "paused"}
 
@@ -3053,10 +3209,22 @@ class Engine:
         elif a == "stop":
             self.paused = False
             self.set_playing(False)
+            k = self.ads.src if self.ads.phase in BREAK_PHASES or self.ads.phase == "restore" else None
+            if k:                                    # mid-break: stop the ad and the music now
+                self.ads_abort(time.time(), "stop")
+                self.ads.src, self.ads.src_paused = None, False
+                self._ads_phase("idle", time.time())
+                if self.current == k:
+                    self.stop_current()
+                    event("info", "playback stopped")
+                self.sources[k].set_volume(100)      # its next start isn't silent
             return {"ok": True, "msg": "stopped", "state": "stopped"}
         elif a == "next":
             if not self.playing or not self.current:
                 return {"ok": False, "error": "nothing is playing"}
+            r = self.ads_skip(time.time())
+            if r is not None:                            # skipped the ad itself
+                return r
             self._resume()                               # skipping while paused also un-pauses
             src = self.sources[self.current]
             try:
@@ -3493,7 +3661,8 @@ class Engine:
 
     def loop_delay(self):
         """Seconds between ticks: fast while a fade runs or a return waits for the song end."""
-        return 0.1 if self.fade or self.outage.phase == "returning" else 1
+        return 0.1 if (self.fade or self.outage.phase == "returning"
+                       or self.ads.phase in ("gap_in", "gap_out")) else 1
 
     def start_fade(self, parts, seconds, now):
         self.fade = Fade(list(parts), now, seconds)
