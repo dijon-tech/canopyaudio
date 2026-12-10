@@ -218,16 +218,18 @@ curl -s -d '{"action":"volume_step","delta":5}'  http://127.0.0.1:8701/cmd   # v
 The whole product is one file, `install-canopy.sh`. Its version lives in one line near the top:
 
 ```
-CANOPY_VERSION="3.4.0"
+CANOPY_VERSION="26.12.0901"
 ```
+
+Versions are `YY.MM.DDNN` (year, month, day + that day's release number, e.g. `26.12.1501`). Always four `DDNN` digits.
 
 To publish:
 
 1. Change `CANOPY_VERSION`.
-   - Test builds use `X.Y.Z-test.N`, which sorts before `X.Y.Z`.
-   - Optionally, add notes in `docs/releases/X.Y.Z.md`.
+   - Test builds use `<version>-test.N` (for example `26.12.0901-test.1`), which sorts before the release.
+   - Optionally, add notes in `docs/releases/<version>.md`.
 2. Commit and push to `main`.
-3. On GitHub, open **Actions → release → Run workflow** (branch `main`). Pushing a tag like `v3.4.1` from git does the same thing.
+3. On GitHub, open **Actions → release → Run workflow** (branch `main`). Pushing a tag like `v26.12.0901` from git does the same thing.
 4. GitHub Actions does the rest:
    - It runs the checks and confirms the tag matches `CANOPY_VERSION`.
    - It publishes the release with `install-canopy.sh`, its `.sha256` and a USB zip.
