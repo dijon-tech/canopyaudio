@@ -1196,8 +1196,10 @@ class RadioSource(MpvSource):
         for st in order[:5]:
             ok, why = self.probe(st["ref"])
             if ok:
+                vol = self.mpv_prop("volume")       # mid-fade or mid-break: the new station starts as loud
+                vol = 100 if isinstance(vol, bool) or not isinstance(vol, (int, float)) else int(round(vol))
                 kill(self.proc)
-                self._launch(st)
+                self._launch(st, volume=vol)
                 return f"{'next' if direction > 0 else 'previous'} station: {st['name']}"
             event("warning", f"Internet Radio: '{st['name']}' unreachable ({why})")
         raise RuntimeError(f"none of the {'next' if direction > 0 else 'previous'} 5 stations answered, so it stayed on this one")
@@ -1925,6 +1927,8 @@ class OutageState:
 AD_SONG_END_SECONDS = 1.5            # "end of song": this little left (or a track change) starts the break
 AD_QUIET_SECONDS = 5                 # silence-failover stays off this long after a break's fade-up
 AD_MAX_TICK_COUNT = 2                # interval timer: at most this much music counted per tick
+AD_OVERRUN_SECONDS = 10              # watchdog: an ad still playing this long after its duration has failed
+AD_MAX_SECONDS = 600                 # watchdog when mpv never reports the duration
 
 
 @dataclass
@@ -1943,6 +1947,8 @@ class AdState:
     quiet_until: float = 0.0         # silence-failover off until then
     last_ad: str | None = None       # the last ad that played through (in-order picks the next one)
     level: int = 0                   # restore: the volume an aborted break left the source at
+    ad_limit: float | None = None    # playing_ad: the ad's duration + AD_OVERRUN_SECONDS, once mpv knows it
+    src_dead: bool = False           # playing_ad: the music source died; failover runs after the ad
 
 
 BREAK_PHASES = {"fading_down", "gap_in", "playing_ad", "gap_out", "fading_up"}
@@ -2119,6 +2125,13 @@ class NetWatch:
         return {"online": self.online, "up_since": self.up_since, "last_check": self.last_check}
 
 
+def ads_lufs(v):
+    """ads_loudness_lufs from the config file: a number clamped to -40..-5, else -16."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+        return -16
+    return min(-5, max(-40, v))
+
+
 class AdPlayer:
     """Plays one ad file in its own mpv process, loudness-normalised, so the music source is left alone."""
 
@@ -2139,7 +2152,7 @@ class AdPlayer:
         mpv = which("mpv")
         if not mpv:
             raise RuntimeError("mpv not found")
-        lufs = self.cfg_fn().get("ads_loudness_lufs", -16)
+        lufs = ads_lufs(self.cfg_fn().get("ads_loudness_lufs"))
         af = f"--af=lavfi=[loudnorm=I={lufs}:TP=-1.5:LRA=11,volume={trim_db}dB]"
         try:
             os.unlink(self.sock())
@@ -2158,6 +2171,16 @@ class AdPlayer:
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
+
+    def duration(self):
+        """The ad's length in seconds from mpv, or None (not playing, not known yet, no IPC)."""
+        if not self.alive():
+            return None
+        try:
+            d = (mpv_ipc(self.sock(), ["get_property", "duration"]) or {}).get("data")
+        except OSError:
+            return None
+        return d if isinstance(d, (int, float)) and not isinstance(d, bool) and d > 0 else None
 
     def result(self):
         """None while running; "done" on a clean exit; "failed" otherwise (including never started)."""
@@ -2463,13 +2486,15 @@ class Engine:
         o, f = self.outage, self.fade
         keys = {o.stream, o.ret_key} | ({"local"} if o.to_local else set())
         level = None
+        if self.ads.phase in BREAK_PHASES:
+            f = None                                # the fade is the break's: it carries on
         if f is not None:
             frac = 1.0 if f.seconds <= 0 else (now - f.start) / f.seconds
             for k, v0, v1 in f.parts:
                 keys.add(k)
                 if k == self.current:
                     level = fade_level(v0, v1, frac)
-        self.fade = None
+            self.fade = None
         for k in keys - {None, self.current}:
             self.sources[k].stop()
         self.outage = OutageState()
@@ -2631,8 +2656,8 @@ class Engine:
             return False
         if self.paused:                             # paused on purpose: hand back after resume
             return False
-        if self.ads.phase in BREAK_PHASES:          # hand back once the break is over
-            return False
+        if self.ads.phase in BREAK_PHASES or self.ads.phase == "restore":
+            return False                            # hand back once the break (and its fade-up) is over
         rem, pos = local.song_remaining(), local.track_pos()
         if o.ret_pos is None:                       # position unknown at the pre-start: learn it now
             o.ret_pos = pos
@@ -2708,6 +2733,7 @@ class Engine:
                 "timing": cfg.get("ads_timing") if cfg.get("ads_timing") in ("song_end", "interval") else d["ads_timing"],
                 "fade_down": num("ads_fade_down_seconds", 0, 60), "fade_up": num("ads_fade_up_seconds", 0, 60),
                 "gap": num("ads_gap_seconds", 0, 60), "max_wait": num("ads_max_wait_seconds", 0, 3600),
+                "loudness": ads_lufs(cfg.get("ads_loudness_lufs")),
                 "items": items if isinstance(items, dict) else {}}
 
     def ads_reconcile(self):
@@ -2722,11 +2748,15 @@ class Engine:
                 cfg.save()
 
     def ads_status(self):
+        """Read from the HTTP thread: copy what the loop may change before using it."""
         c, a = self.ads_cfg(), self.ads
+        phase, ad, music = a.phase, a.ad, a.music_seconds
         count = sum(1 for it in c["items"].values() if isinstance(it, dict) and it.get("enabled") is True)
-        return {"enabled": c["enabled"], "phase": a.phase,
-                "ad": os.path.splitext(a.ad)[0] if a.phase in BREAK_PHASES and a.ad else None,
-                "next_in": max(0, int(c["interval"] * 60 - a.music_seconds)) if c["enabled"] and a.phase == "idle" else None,
+        counting = (c["enabled"] and phase == "idle" and self.playing and not self.paused
+                    and not self.cast.active)       # the timer only runs while music plays
+        return {"enabled": c["enabled"], "phase": phase,
+                "ad": os.path.splitext(ad)[0] if phase in BREAK_PHASES and ad else None,
+                "next_in": max(0, int(c["interval"] * 60 - music)) if counting else None,
                 "enabled_count": count}
 
     def ads_due(self):
@@ -2830,7 +2860,12 @@ class Engine:
         if not self.playing:                        # stopped some other way: the source is about to stop
             self.ads_abort(now, "stopped")
             return False
-        if (self.current != a.src or self.started_at != a.src_started
+        if (a.phase == "playing_ad" and self.current == a.src and self.started_at == a.src_started
+                and not self.sources[a.src].alive()):
+            if not a.src_dead:                      # spec §6: the ad plays out, then normal failover
+                a.src_dead = True
+                log.info("ad break: the music source stopped; failover runs after the ad")
+        elif (self.current != a.src or self.started_at != a.src_started
                 or not self.sources[a.src].alive()):
             if self.ad_player.alive():
                 self.ad_player.stop()
@@ -2874,18 +2909,24 @@ class Engine:
                     self._ad_failed(name, str(e) or type(e).__name__, now)
                     self._ads_phase("gap_out", now)
                     return True
-                a.ad = name
+                a.ad, a.ad_limit, a.src_dead = name, None, False
                 event("info", f"ad break — {name}")
                 self._ads_phase("playing_ad", now)
             return True
         if a.phase == "playing_ad":
             res = self.ad_player.result()
+            if res is None and a.ad_limit is None and now - a.t <= AD_OVERRUN_SECONDS:
+                d = self.ad_player.duration()       # mpv knows it once the file is open
+                if d is not None:
+                    a.ad_limit = d + AD_OVERRUN_SECONDS
             why = None
             if res == "failed":
                 why = "the player stopped with an error"
             elif (res is None and self.monitor.available and now - a.t > 3
                   and self.monitor.last_sound < a.t):
                 why = "no sound for 3 s"
+            elif res is None and now - a.t > (a.ad_limit if a.ad_limit is not None else AD_MAX_SECONDS):
+                why = "timed out"
             if res is None and why is None:
                 return True
             if why is not None:
@@ -2900,6 +2941,10 @@ class Engine:
                         it["fails"] = 0
                         self.config.save()
                 a.last_ad = a.ad
+            if a.src_dead:                          # nothing to resume: the normal failover runs this tick
+                a.src_dead = False
+                self._ads_done(now)
+                return False
             self._ads_phase("gap_out", now)
             return True
         if a.phase == "gap_out":
@@ -2963,7 +3008,10 @@ class Engine:
             return False
         if last is not None:
             a.music_seconds += max(0.0, min(now - last, AD_MAX_TICK_COUNT))
-        if not self.ads_due() or self.outage.phase not in ("none", "on_local"):
+        if not self.ads_due():
+            a.due_since = a.marker = a.due_src = None   # (switched off, or a new interval): arm afresh when due
+            return False
+        if self.outage.phase not in ("none", "on_local"):
             return False
         good, bad = self._ads_split(c["items"])
         if not bad and not any(it.get("enabled") for it in good.values()):
@@ -3282,6 +3330,11 @@ class Engine:
             src = self.sources[self.current]
             if not hasattr(src, "prev"):
                 return {"ok": False, "error": "previous only works on Internet Radio (it goes back a station)"}
+            now = time.time()
+            if self.ads.phase == "playing_ad":          # like Skip: ends the ad, the station stays
+                return self.ads_skip(now)
+            if self.ads.phase in BREAK_PHASES:          # restore fades the new station up from the break's level
+                self.ads_abort(now, "previous")
             self._resume()
             try:
                 msg = src.prev() or "back a station"
@@ -3342,6 +3395,7 @@ class Engine:
                     d["ads_timing"] = s["timing"]
                 if d["ads_enabled"] and not was_on:
                     self.ads.music_seconds = 0.0        # turning ads on never plays one at once
+                    self.ads.due_since = self.ads.marker = self.ads.due_src = None
                 cfg.save()
             event("info", "ads settings saved")
             return {"ok": True}
@@ -3739,6 +3793,7 @@ class Engine:
 
         def shutdown(*_):
             event("info", "shutting down")
+            self.ad_player.stop()
             for s in self.sources.values():
                 s.stop()
             self.sources["spotify"].stop_pairing()

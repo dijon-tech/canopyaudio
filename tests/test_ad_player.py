@@ -101,3 +101,24 @@ def test_stop_kills_and_is_idempotent(E, cfg, spawned, ads_dir):
 def test_rejects_path_traversal(E, cfg, spawned, ads_dir):
     with pytest.raises(RuntimeError):
         E.AdPlayer(lambda: cfg(), str(ads_dir)).play("../sale.mp3", 0)
+
+
+@pytest.mark.parametrize("v, want", [(-100, "-40"), (0, "-5"), ("loud", "-16"), (True, "-16"), (-20.5, "-20.5")])
+def test_play_clamps_loudness(E, cfg, spawned, ads_dir, v, want):
+    E.AdPlayer(lambda: cfg(ads_loudness_lufs=v), str(ads_dir)).play("sale.mp3", 0)
+    assert any(f"loudnorm=I={want}:" in a for a in spawned.args)
+
+
+def test_duration_reads_mpv_property(E, cfg, spawned, ads_dir, monkeypatch):
+    calls = []
+
+    def ipc(sock, command):
+        calls.append(command)
+        return {"data": 31.5}
+    monkeypatch.setattr(E, "mpv_ipc", ipc)
+    p = E.AdPlayer(lambda: cfg(), str(ads_dir))
+    assert p.duration() is None                       # nothing playing
+    p.play("sale.mp3", 0)
+    assert p.duration() == 31.5 and calls == [["get_property", "duration"]]
+    monkeypatch.setattr(E, "mpv_ipc", lambda *a: (_ for _ in ()).throw(OSError("gone")))
+    assert p.duration() is None

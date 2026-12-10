@@ -133,6 +133,43 @@ class FakeLocal(FakeSource):
         return f"{self.pos}|{self.marker}"
 
 
+class FakeRadio(FakeSource):
+    """Radio whose next()/prev() run the real RadioSource.step: the player restarts on a new station at
+    the volume step passes to _launch (100 by default). A restart louder than the player was is a jump."""
+
+    def __init__(self, E, key, net):
+        super().__init__(E, key, net)
+        self.E = E
+        self.cfg = {"playlists": [{"name": f"st{i}", "ref": f"http://st{i}"} for i in range(3)], "active": 0}
+        self.station = None
+        self.proc = None
+        self.launches = []               # the volume of each station change
+
+    def start(self, volume=100, paused=False):
+        super().start(volume, paused)
+        self.station = self.cfg["playlists"][0]
+
+    @staticmethod
+    def probe(url, timeout=8):
+        return True, "ok"
+
+    def mpv_prop(self, name):
+        return self.volume if name == "volume" and self.running else None
+
+    def _launch(self, st, volume=100, paused=False):
+        if self.running and not self.paused and volume > (self.volume or 0) + 10:
+            self.jumps += 1              # the new station cut in louder than the old one was playing
+        self.launches.append(volume)
+        self.station, self.running, self.volume, self.paused = st, True, volume, paused
+
+    def next(self):
+        self.nexts += 1
+        return self.E.RadioSource.step(self, 1)
+
+    def prev(self):
+        return self.E.RadioSource.step(self, -1)
+
+
 class FakeAdPlayer:
     """Stands in for AdPlayer: records play(name, trim_db); the test ends the ad with finish()."""
 
@@ -142,6 +179,7 @@ class FakeAdPlayer:
         self.res = None
         self.stops = 0
         self.raise_on_play = None        # set to an exception to make play() fail
+        self.dur = None                  # duration(): the ad's length in seconds (None = unknown)
 
     def play(self, name, trim_db):
         if self.raise_on_play is not None:
@@ -160,6 +198,9 @@ class FakeAdPlayer:
     def alive(self):
         return self.running
 
+    def duration(self):
+        return self.dur if self.running else None
+
     def result(self):
         if self.running:
             return None
@@ -170,8 +211,8 @@ class Sim:
     def __init__(self, E, eng, clock):
         self.E, self.eng, self.clock = E, eng, clock
         self.net = FakeNet()
-        self.sources = {k: (FakeLocal if k == "local" else FakeSource)(E, k, self.net)
-                        for k in STREAMS + ["local"]}
+        kinds = {"local": FakeLocal, "radio": FakeRadio}
+        self.sources = {k: kinds.get(k, FakeSource)(E, k, self.net) for k in STREAMS + ["local"]}
         eng.sources = self.sources
         self.sources["local"].enabled = lambda: eng.config.src("local").get("enabled", True)
         eng.net = self.net
