@@ -2712,6 +2712,8 @@ class Engine:
 
     def ads_reconcile(self):
         """ads_items matches the files in the ads folder (startup and the Rescan button)."""
+        if not os.path.isdir(ADS_DIR):              # folder missing or unmounted: never wipe the library
+            return
         cfg = self.config
         with cfg.lock:
             new = reconcile_ads(cfg.data.get("ads_items"), ads_files(ADS_DIR))
@@ -3360,8 +3362,13 @@ class Engine:
                         it["fails"] = 0
                     it["enabled"] = on
                 if "trim_db" in cmd:
+                    v = cmd["trim_db"]
                     try:
-                        it["trim_db"] = _int_or(cmd["trim_db"], it.get("trim_db", 0), -6, 6)
+                        v = int(v.strip()) if isinstance(v, str) else v     # "3" from a form
+                    except ValueError:
+                        pass
+                    try:
+                        it["trim_db"] = _int_or(v, it.get("trim_db", 0), -6, 6)
                     except (TypeError, ValueError, OverflowError):
                         pass
                 if cmd.get("move") in ("up", "down"):
@@ -5495,6 +5502,7 @@ def yt_update():
 
 # --------------------------------------------------------------------------- offline music (upload / manage)
 OFFLINE_DIR = os.environ.get("STREAMER_OFFLINE_DIR", "/srv/music/offline")
+ADS_DIR = os.environ.get("STREAMER_ADS_DIR", "/srv/music/ads")
 UPLOAD_SUBDIR = "Uploaded"                  # browser uploads live here; the installer's USB re-sync leaves it alone
 MUSIC_EXT = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav"}
 MIN_FREE_BYTES = 1 << 30                    # always keep 1 GB free on the disk
@@ -5551,17 +5559,14 @@ def mb(n):
     return f"{n / 1048576:.1f} MB" if n < 1 << 30 else f"{n / (1 << 30):.2f} GB"
 
 
-@app.route("/music/upload", methods=["POST"])
-@login_required
-def music_upload():
-    wants_json = request.headers.get("X-Requested-With") == "fetch"
-    dest_dir = os.path.join(OFFLINE_DIR, UPLOAD_SUBDIR)
+def save_uploads(dest_dir, files):
+    """Validate and save uploaded audio files into dest_dir. Returns (saved names, error texts, saved paths)."""
     saved, errors, new_paths = [], [], []
     try:
         os.makedirs(dest_dir, exist_ok=True)
     except OSError as e:
         errors.append(f"can't create upload folder: {e}")
-    for f in ([] if errors else request.files.getlist("files")):
+    for f in ([] if errors else files):
         name = clean_name(f.filename)
         ext = os.path.splitext(name or "")[1]
         if not name or ext not in MUSIC_EXT:
@@ -5597,6 +5602,14 @@ def music_upload():
             continue
         saved.append(base)
         new_paths.append(final)
+    return saved, errors, new_paths
+
+
+@app.route("/music/upload", methods=["POST"])
+@login_required
+def music_upload():
+    wants_json = request.headers.get("X-Requested-With") == "fetch"
+    saved, errors, new_paths = save_uploads(os.path.join(OFFLINE_DIR, UPLOAD_SUBDIR), request.files.getlist("files"))
     if new_paths:
         eng("local_added", paths=new_paths)
     if wants_json:
@@ -5606,6 +5619,118 @@ def music_upload():
     for e in errors:
         flash(e, "err")
     return redirect(src_url("local"))
+
+
+# --------------------------------------------------------------------------- store ads (admin)
+def ads_page_data():
+    """Ad settings and library as the engine keeps them in config.json."""
+    try:
+        with open(os.path.join(DATA, "config.json")) as f:
+            c = json.load(f)
+    except (OSError, ValueError):
+        c = {}
+    c = c if isinstance(c, dict) else {}
+    items = c.get("ads_items") if isinstance(c.get("ads_items"), dict) else {}
+
+    def num(v, d):
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else d
+    rows = []
+    for name, it in items.items():
+        if not isinstance(it, dict):
+            continue
+        lp = it.get("last_played")
+        rows.append({"name": name, "enabled": it.get("enabled") is True, "pos": num(it.get("pos"), 0),
+                     "trim_db": int(num(it.get("trim_db"), 0)), "plays": int(num(it.get("plays"), 0)),
+                     "last_played": time.strftime("%b %d, %H:%M", time.localtime(lp))
+                     if isinstance(lp, (int, float)) and not isinstance(lp, bool) else None})
+    rows.sort(key=lambda r: (r["pos"], r["name"].lower()))
+    settings = {"enabled": c.get("ads_enabled") is True,
+                "interval": int(num(c.get("ads_interval_minutes"), 15)),
+                "order": c.get("ads_order") if c.get("ads_order") in ("in_order", "shuffle") else "in_order",
+                "timing": c.get("ads_timing") if c.get("ads_timing") in ("song_end", "interval") else "song_end"}
+    return settings, rows
+
+
+@app.route("/ads")
+@admin_required
+def ads_page():
+    settings, rows = ads_page_data()
+    try:
+        free = shutil.disk_usage(ADS_DIR if os.path.isdir(ADS_DIR) else "/").free
+    except OSError:
+        free = 0
+    return render_template("ads.html", st=eng_status(), ads_settings=settings, ads=rows, free=free,
+                           exts=sorted(MUSIC_EXT))
+
+
+@app.route("/ads/upload", methods=["POST"])
+@admin_required
+def ads_upload():
+    wants_json = request.headers.get("X-Requested-With") == "fetch"
+    saved, errors, _paths = save_uploads(ADS_DIR, request.files.getlist("files"))
+    if saved:
+        eng("ads_rescan")
+    if wants_json:
+        return jsonify({"ok": not errors, "saved": saved, "errors": errors})
+    if saved:
+        flash(f"Uploaded {len(saved)} ad(s)", "ok")
+    for e in errors:
+        flash(e, "err")
+    return redirect(url_for("ads_page"))
+
+
+@app.route("/ads/delete", methods=["POST"])
+@admin_required
+def ads_delete():
+    name = request.form.get("name", "")
+    root = os.path.realpath(ADS_DIR)
+    p = os.path.realpath(os.path.join(root, name)) if name else ""
+    if not name or name != os.path.basename(name) or os.path.dirname(p) != root or not os.path.isfile(p) \
+            or os.path.splitext(p)[1].lower() not in MUSIC_EXT:
+        flash("That ad isn't in the ads folder", "err")
+        return redirect(url_for("ads_page"))
+    try:
+        os.unlink(p)
+    except OSError as e:
+        flash(f"Couldn't remove {name}: {e}", "err")
+        return redirect(url_for("ads_page"))
+    eng("ads_rescan")
+    flash(f"Removed {name}", "ok")
+    return redirect(url_for("ads_page"))
+
+
+@app.route("/ads/update", methods=["POST"])
+@admin_required
+def ads_update():
+    f = request.form
+    kw = {"name": f.get("name", "")}
+    if "enabled" in f:
+        kw["enabled"] = f["enabled"] == "1"
+    if "trim_db" in f:
+        try:
+            kw["trim_db"] = min(6, max(-6, int(f["trim_db"].strip())))
+        except ValueError:
+            flash("Volume trim must be a whole number from -6 to 6", "err")
+            return redirect(url_for("ads_page"))
+    if f.get("move") in ("up", "down"):
+        kw["move"] = f["move"]
+    flash_result(eng("ads_update", **kw))
+    return redirect(url_for("ads_page"))
+
+
+@app.route("/ads/settings", methods=["POST"])
+@admin_required
+def ads_settings():
+    f = request.form
+    try:
+        interval = min(240, max(1, int(f.get("ads_interval_minutes", "").strip())))
+    except ValueError:
+        flash("Minutes between ads must be a whole number from 1 to 240", "err")
+        return redirect(url_for("ads_page"))
+    s = {"enabled": f.get("ads_enabled") == "on", "interval_minutes": interval,
+         "order": f.get("ads_order", ""), "timing": f.get("ads_timing", "")}
+    flash_result(eng("ads_settings", settings=s), "Ad settings saved")
+    return redirect(url_for("ads_page"))
 
 
 @app.route("/music/delete", methods=["POST"])
@@ -6355,16 +6480,17 @@ document.documentElement.style.setProperty('--on-accent',canopyOn(getComputedSty
   <symbol id="i-radio" viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M7 8l9-5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="15.5" cy="14" r="2.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M6.5 12.5h3M6.5 15.5h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
   <symbol id="i-library" viewBox="0 0 24 24"><path d="M5 4v16M9.5 4v16M14 5l4.5 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
   <symbol id="i-note" viewBox="0 0 24 24"><path d="M9 18V5l11-2v13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6" cy="18" r="3" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="17" cy="16" r="3" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
+  <symbol id="i-ads" viewBox="0 0 24 24"><path d="M3 10v4a1 1 0 0 0 1 1h3l8 4V5L7 9H4a1 1 0 0 0-1 1zM19 9a4 4 0 0 1 0 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M4 21a8 8 0 0 1 16 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
   <symbol id="i-out" viewBox="0 0 24 24"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
 </svg>
 {% if me %}
 {% set ep = request.endpoint %}
-{% set section = 'sources' if ep in ('sources','spotify_import','pandora_import','radio_test') else
+{% set section = 'ads' if ep == 'ads_page' else 'sources' if ep in ('sources','spotify_import','pandora_import','radio_test') else
                  'system' if ep in ('settings','branding','network','users_page','logs','updates_page') else
                  'dashboard' if ep == 'dashboard' else '' %}
 {% set nav = [('dashboard', '/', 'Now Playing', 'i-now'), ('sources', '/sources', 'Sources', 'i-sources')] %}
-{% if is_admin %}{% set nav = nav + [('system', '/settings', 'System', 'i-system')] %}{% endif %}
+{% if is_admin %}{% set nav = nav + [('ads', '/ads', 'Ads', 'i-ads'), ('system', '/settings', 'System', 'i-system')] %}{% endif %}
 <aside class="side">
   <a class="brand" href="/"><img src="{{ brand.logo }}" alt=""><span>{{ brand.name }}</span></a>
   {{ ui.main_nav(nav, section, 'sidebar', 'system' if update_dot) }}
@@ -6464,6 +6590,7 @@ cat > /opt/streamer/templates/dashboard.html <<'STREAMER_EOF_DASHBOARD_HTML'
   <button type="button" onclick="castStop(this)">Stop cast</button>
 </div>
 <div id="outage-note" class="small mut" role="status" hidden></div>
+<div id="ad-note" class="small mut" role="status" hidden></div>
 
 <section class="np" aria-label="Now playing">
   <div class="np-art">
@@ -6565,10 +6692,17 @@ function renderOutage(o){
   let t=o?OUTAGE_COPY[o.phase]:'';
   if(o&&o.phase==='returning')t='Internet back — returning to '+(o.returning_to||'your music')+' after this song';
   n.textContent=t||'';n.hidden=!t}
+function renderAd(a){
+  const n=document.getElementById('ad-note');
+  let t='';
+  if(a&&a.ad)t='Ad: '+a.ad;
+  else if(a&&a.enabled&&a.enabled_count>0&&a.next_in!=null)t='Next ad in ~'+Math.max(1,Math.ceil(a.next_in/60))+' min';
+  n.textContent=t;n.hidden=!t}
 function render(st){
   ST=st;
   renderCast(st.cast);
   renderOutage(st.outage);
+  renderAd(st.ads);
   if(st.error){document.getElementById('np-src').textContent='The playback engine isn\'t answering';document.getElementById('np-dot').className='dot bad';return}
   const live=st.cast&&st.cast.active;
   const src=st.sources.find(x=>x.key===st.current);
@@ -7742,6 +7876,126 @@ cat > /opt/streamer/templates/settings.html <<'STREAMER_EOF_SETTINGS_HTML'
 </div>
 {% endblock %}
 STREAMER_EOF_SETTINGS_HTML
+
+cat > /opt/streamer/templates/ads.html <<'STREAMER_EOF_ADS_HTML'
+{% extends "base.html" %}{% block title %}Ads{% endblock %}
+{% import "_macros.html" as ui %}
+{% macro csrf() %}<input type="hidden" name="csrf" value="{{ csrf_token() }}">{% endmacro %}
+{% block body %}
+{% set a = ads_settings %}
+{% set live = st.ads if st and st.ads else none %}
+<div class="card">
+  <h2>Store ads</h2>
+  <p class="small mut">Short announcements that play between the music. The music fades down, one ad plays, and the music fades back up where it left off. Ads are never played over a cast, and never while the box is stopped or paused.</p>
+  {% if live and live.enabled and not live.enabled_count %}<div class="flash err" role="status">Ads are on, but no ads are enabled.</div>{% endif %}
+  <form method="post" action="/ads/settings">
+    {{ csrf() }}
+    <div class="grid">
+      <div><label><input type="checkbox" name="ads_enabled" {{ 'checked' if a.enabled }}> Play ads</label>
+        <div class="small mut">Off by default. Turning ads on starts the timer fresh, so no ad plays right away.</div></div>
+      <div><label for="ads_interval">Play an ad every (minutes)</label>
+        <input id="ads_interval" type="number" min="1" max="240" name="ads_interval_minutes" value="{{ a.interval }}" required></div>
+      <div><label for="ads_order">Order</label>
+        <select id="ads_order" name="ads_order">
+          <option value="in_order" {{ 'selected' if a.order == 'in_order' }}>In order</option>
+          <option value="shuffle" {{ 'selected' if a.order == 'shuffle' }}>Shuffle</option>
+        </select></div>
+      <div><label for="ads_timing">When</label>
+        <select id="ads_timing" name="ads_timing">
+          <option value="song_end" {{ 'selected' if a.timing == 'song_end' }}>At the end of a song</option>
+          <option value="interval" {{ 'selected' if a.timing == 'interval' }}>Exactly on time</option>
+        </select></div>
+    </div>
+    <div style="margin-top:16px"><button class="primary">Save ad settings</button></div>
+  </form>
+  <p class="small mut" style="margin-top:12px">The interval counts only music that is actually playing. "At the end of a song" waits for the song to finish (up to 3 minutes), so the music is never cut off mid-line.</p>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <div class="lbl">Upload ads</div>
+    <label id="drop" for="pick" class="drop">
+      <b>Drop audio files here</b> or click to choose<br>
+      <span class="small mut">{{ exts|join(', ') }}. New ads are turned on and go to the end of the order.</span>
+    </label>
+    <input id="pick" type="file" multiple accept="{{ exts|join(',') }},audio/*" style="display:none">
+    <div id="queue" class="small" style="margin-top:8px"></div>
+    <div class="small mut" style="margin-top:6px">Free disk space: <b class="gold">{{ free|mb }}</b> (uploads stop 1 GB short of full)</div>
+  </div>
+  <div class="card">
+    <div class="lbl">Loudness</div>
+    <p class="small mut">Every ad is levelled to about the same loudness as the music, whatever its mastering. If one still sounds too loud or too quiet, adjust its trim below. The uploaded file is never changed.</p>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Ads in the library</h2>
+  <table class="stack">
+    <thead><tr><th>Ad</th><th>On</th>{% if a.order == 'in_order' %}<th>Order</th>{% endif %}<th>Volume trim</th><th class="td-r">Plays</th><th>Last played</th><th></th></tr></thead>
+    <tbody>
+    {% for ad in ads %}
+      <tr>
+        <td><b>{{ ad.name }}</b></td>
+        <td data-l="On"><form class="inline" method="post" action="/ads/update">{{ csrf() }}<input type="hidden" name="name" value="{{ ad.name }}">
+          <input type="hidden" name="enabled" value="{{ '0' if ad.enabled else '1' }}">
+          <button aria-label="{{ 'Turn off ' if ad.enabled else 'Turn on ' }}{{ ad.name }}" aria-pressed="{{ 'true' if ad.enabled else 'false' }}">{{ 'On' if ad.enabled else 'Off' }}</button></form></td>
+        {% if a.order == 'in_order' %}<td data-l="Order"><form class="inline" method="post" action="/ads/update">{{ csrf() }}<input type="hidden" name="name" value="{{ ad.name }}">
+          <button name="move" value="up" aria-label="Move {{ ad.name }} up" title="Move up" {{ 'disabled' if loop.first }}>Up</button>
+          <button name="move" value="down" aria-label="Move {{ ad.name }} down" title="Move down" {{ 'disabled' if loop.last }}>Down</button></form></td>{% endif %}
+        <td data-l="Trim"><form class="inline" method="post" action="/ads/update">{{ csrf() }}<input type="hidden" name="name" value="{{ ad.name }}">
+          <select name="trim_db" aria-label="Volume trim for {{ ad.name }}" onchange="this.form.submit()">
+            {% for v in range(-6, 7) %}<option value="{{ v }}" {{ 'selected' if v == ad.trim_db }}>{{ '%+d dB'|format(v) if v else '0 dB' }}</option>{% endfor %}
+          </select><noscript><button>Set</button></noscript></form></td>
+        <td class="td-r" data-l="Plays">{{ ad.plays }}</td>
+        <td class="small mut" data-l="Last">{{ ad.last_played or 'never' }}</td>
+        <td class="td-r"><form class="inline" method="post" action="/ads/delete" onsubmit="return confirm('Delete {{ ad.name|e }} from the box?')">{{ csrf() }}<input type="hidden" name="name" value="{{ ad.name }}"><button class="danger" aria-label="Delete {{ ad.name }}">Delete</button></form></td>
+      </tr>
+    {% else %}<tr><td colspan="7" class="mut">No ads yet. Upload some above.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</div>
+<style>
+.drop{display:block;margin:10px 0 0;padding:26px 14px;text-align:center;border:2px dashed var(--line);border-radius:12px;cursor:pointer;color:var(--fg);background:color-mix(in srgb,var(--a) 5%,transparent)}
+.drop.over{border-color:var(--accent);background:color-mix(in srgb,var(--a) 15%,transparent)}
+.qrow{display:flex;justify-content:space-between;gap:8px;padding:3px 0;border-bottom:1px solid var(--line)}
+</style>
+{% endblock %}
+{% block script %}
+<script>
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const drop=document.getElementById('drop'), pick=document.getElementById('pick'), q=document.getElementById('queue');
+['dragenter','dragover'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.add('over')}));
+['dragleave','drop'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.remove('over')}));
+drop.addEventListener('drop',ev=>send([...ev.dataTransfer.files]));
+pick.addEventListener('change',()=>send([...pick.files]));
+let busy=false;
+async function send(files){
+  if(busy||!files.length)return; busy=true; let ok=0;
+  q.innerHTML=files.map((f,i)=>`<div class="qrow"><span>${esc(f.name)}</span><span id="q${i}" class="mut">waiting</span></div>`).join('');
+  for(let i=0;i<files.length;i++){
+    const st=document.getElementById('q'+i);
+    try{
+      const r=await up(files[i],p=>st.textContent=p+'%');
+      if(r.ok){st.textContent='Added';st.className='ok';ok++}
+      else{st.textContent='Not added: '+(r.errors||[r.error]).join('; ');st.className='err'}
+    }catch(e){st.textContent='Not added: '+e;st.className='err'}
+  }
+  busy=false; pick.value='';
+  if(ok) q.insertAdjacentHTML('beforeend',`<div style="margin-top:8px">${ok} ad(s) added. <a href="/ads">Refresh the list</a></div>`);
+}
+function up(file,prog){return new Promise((res,rej)=>{
+  const fd=new FormData(); fd.append('files',file);
+  const x=new XMLHttpRequest(); x.open('POST','/ads/upload');
+  x.setRequestHeader('X-CSRF',CSRF); x.setRequestHeader('X-Requested-With','fetch');
+  x.upload.onprogress=e=>{if(e.lengthComputable)prog(Math.round(e.loaded*100/e.total))};
+  x.onload=()=>{if(x.status===401){location='/login';return}
+    if(x.status===413){res({ok:false,errors:['file too large (max 500 MB)']});return}
+    try{res(JSON.parse(x.responseText))}catch(e){rej('HTTP '+x.status)}};
+  x.onerror=()=>rej('network error'); x.send(fd);
+})}
+</script>
+{% endblock %}
+STREAMER_EOF_ADS_HTML
 
 cat > /opt/streamer/templates/spotify_import.html <<'STREAMER_EOF_SPOTIFY_IMPORT_HTML'
 {% extends "base.html" %}{% block title %}Import Spotify playlists{% endblock %}
@@ -12022,7 +12276,8 @@ fi
 
 MUSIC_SRC="${MUSIC_SRC:-$SRC_DIR/Music Offline}"
 OFFLINE_DIR="$MUSIC_DIR/offline"
-mkdir -p "$OFFLINE_DIR"
+ADS_DIR="$MUSIC_DIR/ads"                  # store ads (web UI uploads); same owner/mode as offline/ via the chown below
+mkdir -p "$OFFLINE_DIR" "$ADS_DIR"
 if [ -d "$MUSIC_SRC" ]; then
     NEED_KB=$(du -sk "$MUSIC_SRC" | cut -f1)
     FREE_KB=$(df -Pk "$MUSIC_DIR" | awk 'NR==2{print $4}')

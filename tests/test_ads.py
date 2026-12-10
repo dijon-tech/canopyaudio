@@ -888,6 +888,7 @@ def test_rescan_picks_up_new_files(sim, ads_dir):
 def real_eng(_real_eng):
     """An Engine with real sources, for status() (the sim's fake sources are too thin for it)."""
     _real_eng.monitor = SimpleNamespace(available=False, level=0, last_sound=None, error=None)
+    _real_eng.config.data["ads_items"] = {}      # the shared on-disk config may carry items from earlier tests
     return _real_eng
 
 
@@ -912,3 +913,21 @@ def test_status_ad_name_during_break(real_eng):
     assert st["phase"] == "playing_ad" and st["ad"] == "sale" and st["next_in"] is None
     real_eng.ads.phase = "restore"
     assert real_eng.status()["ads"]["ad"] is None
+
+
+def test_rescan_with_missing_folder_keeps_items(sim, tmp_path, monkeypatch):
+    sim.ads(on=False, items=["keep.mp3"])
+    monkeypatch.setattr(sim.E, "ADS_DIR", str(tmp_path / "not-mounted"))
+    before = dict(sim.eng.config.data["ads_items"])
+    r = cmd(sim, "ads_rescan")
+    assert r["ok"] and sim.eng.config.data["ads_items"] == before
+
+
+def test_update_accepts_numeric_string_trim(sim):
+    sim.ads(on=False, items=["a.mp3"])
+    cmd(sim, "ads_update", name="a.mp3", trim_db="3")
+    assert sim.eng.config.data["ads_items"]["a.mp3"]["trim_db"] == 3
+    cmd(sim, "ads_update", name="a.mp3", trim_db=" -4 ")
+    assert sim.eng.config.data["ads_items"]["a.mp3"]["trim_db"] == -4
+    cmd(sim, "ads_update", name="a.mp3", trim_db="loud")
+    assert sim.eng.config.data["ads_items"]["a.mp3"]["trim_db"] == -4
