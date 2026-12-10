@@ -6531,6 +6531,8 @@ async function cmd(action,extra={}){
   if(typeof refresh==='function'){ refresh(); [500,1500,3000,6000].forEach(t=>setTimeout(refresh,t)); }
   return j;
 }
+/* forms with data-confirm ask first; the text sits in an attribute (autoescaped), never inside inline JS */
+document.addEventListener('submit',e=>{const m=e.target&&e.target.dataset&&e.target.dataset.confirm;if(m&&!confirm(m))e.preventDefault()});
 /* hash-mode tabs switch <section class="gpanel" id="p-KEY"> panels and remember the choice in the address */
 document.querySelectorAll('.segtabs[data-mode=hash]').forEach(el=>{
   const tabs=[...el.querySelectorAll('a[data-k]')];
@@ -7115,7 +7117,7 @@ setInterval(tickCast,1000);
           <td class="td-r">
             {% if not (src and src.active == loop.index0) %}
             <form class="inline" method="post" action="/playlists/activate">{{ csrf() }}<input type="hidden" name="source" value="{{ key }}"><input type="hidden" name="index" value="{{ loop.index0 }}"><button>Use</button></form>{% endif %}
-            {% if is_admin %}<form class="inline" method="post" action="/playlists/delete" onsubmit="return confirm('Remove {{ p.name|e }}?')">{{ csrf() }}<input type="hidden" name="source" value="{{ key }}"><input type="hidden" name="index" value="{{ loop.index0 }}"><button class="danger">Remove</button></form>{% endif %}
+            {% if is_admin %}<form class="inline" method="post" action="/playlists/delete" data-confirm="Remove {{ p.name }}?">{{ csrf() }}<input type="hidden" name="source" value="{{ key }}"><input type="hidden" name="index" value="{{ loop.index0 }}"><button class="danger">Remove</button></form>{% endif %}
           </td>
         </tr>
       {% else %}
@@ -7948,7 +7950,7 @@ cat > /opt/streamer/templates/ads.html <<'STREAMER_EOF_ADS_HTML'
           </select><noscript><button>Set</button></noscript></form></td>
         <td class="td-r" data-l="Plays">{{ ad.plays }}</td>
         <td class="small mut" data-l="Last">{{ ad.last_played or 'never' }}</td>
-        <td class="td-r"><form class="inline" method="post" action="/ads/delete" onsubmit="return confirm('Delete {{ ad.name|e }} from the box?')">{{ csrf() }}<input type="hidden" name="name" value="{{ ad.name }}"><button class="danger" aria-label="Delete {{ ad.name }}">Delete</button></form></td>
+        <td class="td-r"><form class="inline" method="post" action="/ads/delete" data-confirm="Delete {{ ad.name }} from the box?">{{ csrf() }}<input type="hidden" name="name" value="{{ ad.name }}"><button class="danger" aria-label="Delete {{ ad.name }}">Delete</button></form></td>
       </tr>
     {% else %}<tr><td colspan="7" class="mut">No ads yet. Upload some above.</td></tr>{% endfor %}
     </tbody>
@@ -8088,7 +8090,7 @@ cat > /opt/streamer/templates/users.html <<'STREAMER_EOF_USERS_HTML'
         </td>
         <td class="td-r">
           {% if u.name != me and not (u.admin and admins <= 1) %}
-          <form class="inline" method="post" action="/users/delete" onsubmit="return confirm('Delete {{ u.name|e }}? They lose access right away.')">
+          <form class="inline" method="post" action="/users/delete" data-confirm="Delete {{ u.name }}? They lose access right away.">
             <input type="hidden" name="csrf" value="{{ csrf_token() }}"><input type="hidden" name="username" value="{{ u.name }}">
             <button class="danger">Delete</button></form>
           {% endif %}

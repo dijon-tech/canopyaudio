@@ -206,3 +206,45 @@ def test_installer_creates_ads_dir_like_offline(tmp_path):
     off, ads = tmp_path / "srv" / "offline", tmp_path / "srv" / "ads"
     assert ads.is_dir() and os.stat(ads).st_mode == os.stat(off).st_mode
     assert os.stat(ads).st_uid == os.stat(off).st_uid
+
+
+# --------------------------------------------------------------------------- stored XSS via names in confirm dialogs
+EVIL = "x');alert(1);('"
+
+
+def _assert_safe_confirm(html, text):
+    assert "onsubmit=\"return confirm(" + "'" + text.split("'")[0] not in html
+    import re
+    for m in re.finditer(r'on(?:submit|click)="[^"]*"', html):
+        assert EVIL.split("'")[0] + "&#39;" not in m.group(0) and "alert(1)" not in m.group(0)
+    assert 'data-confirm="' + text.replace("'", "&#39;") + '"' in html
+
+
+def test_ads_page_confirm_is_not_inline_js(admin_client, data_dir, stub_status):
+    (data_dir / "config.json").write_text(json.dumps({"ads_items": {
+        EVIL + ".mp3": {"enabled": True, "pos": 0, "trim_db": 0, "plays": 0, "last_played": None}}}))
+    html = admin_client.get("/ads").data.decode()
+    _assert_safe_confirm(html, f"Delete {EVIL}.mp3 from the box?")
+
+
+def test_playlist_confirm_is_not_inline_js(admin_client, ui_mod, monkeypatch):
+    monkeypatch.setattr(ui_mod, "read_config", lambda: {"radio": [{"name": EVIL, "ref": "http://x"}]})
+    html = admin_client.get("/sources").data.decode()
+    _assert_safe_confirm(html, f"Remove {EVIL}?")
+
+
+def test_user_confirm_is_not_inline_js(admin_client, ui_mod):
+    from werkzeug.security import generate_password_hash
+    u = ui_mod.load_ui()
+    u["users"][EVIL] = {"hash": generate_password_hash("xxxxxxxx12"), "admin": False, "v": "z", "created": 0}
+    ui_mod.save_ui(u)
+    try:
+        html = admin_client.get("/users").data.decode()
+    finally:
+        u["users"].pop(EVIL)
+        ui_mod.save_ui(u)
+    _assert_safe_confirm(html, f"Delete {EVIL}? They lose access right away.")
+
+
+def test_base_has_data_confirm_listener(admin_client):
+    assert "dataset.confirm" in admin_client.get("/users").data.decode()
