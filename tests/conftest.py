@@ -218,3 +218,10 @@ class FakeClock:
 @pytest.fixture
 def clock():
     return FakeClock()
+
+
+def item(**kw):
+    """A default ads_items entry with overrides."""
+    d = {"enabled": True, "pos": 0, "trim_db": 0, "plays": 0, "last_played": None, "fails": 0}
+    d.update(kw)
+    return d

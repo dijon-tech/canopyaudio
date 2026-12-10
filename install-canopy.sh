@@ -415,10 +415,12 @@ GOLIB_PORT = int(os.environ.get("STREAMER_GOLIB_PORT", "3678"))
 SPOTIFY_PROBE_URL = os.environ.get("STREAMER_SPOTIFY_PROBE", "https://apresolve.spotify.com/?type=accesspoint")
 YT_COOKIES = os.path.join(DATA, "yt-cookies.txt")
 OFFLINE_DIR = os.environ.get("STREAMER_OFFLINE_DIR", "/srv/music/offline")   # synced from the USB "Music Offline" folder
+ADS_DIR = os.environ.get("STREAMER_ADS_DIR", "/srv/music/ads")                # store ads, uploaded from the web UI
 API_HOST = "127.0.0.1"
 API_PORT = int(os.environ.get("STREAMER_API_PORT", "8701"))
 VENV_BIN = os.path.dirname(os.path.abspath(sys.executable))
 AUDIO_EXT = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".wma", ".alac", ".aiff"}
+ADS_EXT = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav"}          # same set the web UI accepts for uploads
 
 SOURCE_LABELS = {"spotify": "Spotify", "pandora": "Pandora", "radio": "Internet Radio",
                  "ytmusic": "YouTube Music", "local": "Local Library"}
@@ -477,6 +479,16 @@ DEFAULT_CONFIG = {
     "outage_return_fade_seconds": 3,     # fade length when returning to the stream
     "outage_return_max_wait": 360,       # give up waiting for a song end after this (config file only)
     "outage_targets": ["apresolve.spotify.com:443", "1.1.1.1:443", "8.8.8.8:53"],  # config file only
+    "ads_enabled": False,                # play store ads between the music (admin switch)
+    "ads_interval_minutes": 15,          # an ad break comes due this often (1-240)
+    "ads_order": "in_order",             # in_order | shuffle
+    "ads_timing": "song_end",            # song_end | interval
+    "ads_fade_down_seconds": 2,          # config file only
+    "ads_fade_up_seconds": 3,            # config file only
+    "ads_gap_seconds": 0.5,              # silence either side of the ad (config file only)
+    "ads_max_wait_seconds": 180,         # play the ad anyway after waiting this long for a song end (config file only)
+    "ads_loudness_lufs": -16,            # ad loudness target (config file only)
+    "ads_items": {},                     # file name -> {enabled, pos, trim_db, plays, last_played, fails}
     "sources": {
         "spotify": {"enabled": True, "shuffle": True, "active": 0, "playlists": [],
                     "auth_mode": "device_auth"},
@@ -1855,6 +1867,89 @@ class OutageState:
     ret_pos: int | None = None
     ret_wait_paused: float = 0.0     # time paused (or cast over) while returning: not part of the max wait
     no_buffer: bool = False          # treat the stream as having nothing buffered
+
+
+# --------------------------------------------------------------------------- ads library
+def ads_files(ads_dir=ADS_DIR):
+    """Audio file names in the (flat) ads folder, sorted case-insensitively; [] if it is missing."""
+    try:
+        names = os.listdir(ads_dir)
+    except OSError:
+        return []
+    ok = [n for n in names if os.path.splitext(n)[1].lower() in ADS_EXT and os.path.isfile(os.path.join(ads_dir, n))]
+    return sorted(ok, key=lambda n: (n.lower(), n))
+
+
+def _int_or(v, default, lo=None, hi=None):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v in (float("inf"), float("-inf")):
+        return default
+    v = int(v)
+    if lo is not None:
+        v = max(lo, v)
+    if hi is not None:
+        v = min(hi, v)
+    return v
+
+
+def reconcile_ads(items, files):
+    """A new ads_items dict matching the files on disk: stale entries dropped, new files added enabled at the
+    end, positions renumbered 0..n-1 in their existing order, values clamped/coerced to valid types."""
+    items = items if isinstance(items, dict) else {}
+    keep = [n for n in files if n in items]
+    keep.sort(key=lambda n: _int_or(items[n].get("pos") if isinstance(items[n], dict) else None, len(files)))
+    out = {}
+    for i, n in enumerate(keep + sorted(n for n in files if n not in items)):
+        it = items.get(n)
+        it = it if isinstance(it, dict) else {}
+        lp = it.get("last_played")
+        out[n] = {"enabled": it["enabled"] if isinstance(it.get("enabled"), bool) else True,
+                  "pos": i,
+                  "trim_db": _int_or(it.get("trim_db"), 0, -6, 6),
+                  "plays": _int_or(it.get("plays"), 0, 0),
+                  "last_played": float(lp) if isinstance(lp, (int, float)) and not isinstance(lp, bool) else None,
+                  "fails": _int_or(it.get("fails"), 0, 0)}
+    return out
+
+
+class AdPicker:
+    """Chooses the next ad: in library order, or shuffled so every ad plays once per round."""
+
+    def __init__(self, rng=None):
+        self.rng = rng or random.Random()
+        self.bag = []
+        self.round_played = set()
+
+    def _shuffled(self, names):
+        names = sorted(names)
+        self.rng.shuffle(names)
+        return names
+
+    def next(self, items, order, last):
+        enabled = {n for n, it in items.items() if it["enabled"]}
+        if not enabled:
+            return None
+        if order == "shuffle":
+            return self._next_shuffle(enabled, last)
+        names = sorted(enabled, key=lambda n: items[n]["pos"])
+        after = items[last]["pos"] if last in items else None
+        if after is not None:
+            for n in names:
+                if items[n]["pos"] > after:
+                    return n
+        return names[0]
+
+    def _next_shuffle(self, enabled, last):
+        self.bag = [n for n in self.bag if n in enabled]
+        self.bag += self._shuffled(n for n in enabled if n not in self.bag and n not in self.round_played)
+        if not self.bag:                                  # round over: refill
+            self.round_played = set()
+            self.bag = self._shuffled(enabled)
+            if len(self.bag) > 1 and self.bag[0] == last:
+                j = self.rng.randrange(1, len(self.bag))
+                self.bag[0], self.bag[j] = self.bag[j], self.bag[0]
+        pick = self.bag.pop(0)
+        self.round_played.add(pick)
+        return pick
 
 
 # --------------------------------------------------------------------------- engine
