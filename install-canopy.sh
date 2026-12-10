@@ -1921,6 +1921,30 @@ class OutageState:
     no_buffer: bool = False          # treat the stream as having nothing buffered
 
 
+# --------------------------------------------------------------------------- ads layer
+AD_SONG_END_SECONDS = 1.5            # "end of song": this little left (or a track change) starts the break
+AD_QUIET_SECONDS = 5                 # silence-failover stays off this long after a break's fade-up
+AD_MAX_TICK_COUNT = 2                # interval timer: at most this much music counted per tick
+
+
+@dataclass
+class AdState:
+    phase: str = "idle"              # idle | fading_down | gap_in | playing_ad | gap_out | fading_up | restore
+    music_seconds: float = 0.0       # music played to the speakers since the last break
+    last_tick: float | None = None
+    due_since: float | None = None   # first tick the break was due (end-of-song cap counts from here)
+    marker: str | None = None        # source's track_marker() when the break became due
+    src: str | None = None           # the music source the break faded down
+    src_paused: bool = False         # the break paused it (else it kept running at volume 0, like radio)
+    ad: str | None = None            # file name of the ad being played
+    t: float = 0.0                   # when the current phase began
+    quiet_until: float = 0.0         # silence-failover off until then
+    last_ad: str | None = None       # the last ad that played through (in-order picks the next one)
+
+
+BREAK_PHASES = {"fading_down", "gap_in", "playing_ad", "gap_out", "fading_up"}
+
+
 # --------------------------------------------------------------------------- ads library
 def ads_files(ads_dir=ADS_DIR):
     """Audio file names in the (flat) ads folder, sorted case-insensitively; [] if it is missing."""
@@ -2178,6 +2202,9 @@ class Engine:
         self.net = NetWatch(lambda: self.config.data,   # started in run(): first check is synchronous
                             extra_targets_fn=self.outage_extra_targets)
         self.outage = OutageState()
+        self.ads = AdState()
+        self.ad_player = AdPlayer(lambda: self.config.data)
+        self.ad_picker = AdPicker()
         self.airplay = AirPlay(self, data_dir=DATA, run_dir=RUN)
         self.bt = BluetoothManager(self)            # started in run(): needs the system D-Bus
         probe = self.cast_probe()
@@ -2653,6 +2680,130 @@ class Engine:
         self.outage = OutageState()
         return True
 
+    # ---- ads layer (a short ad between songs every N minutes of music)
+    def ads_cfg(self):
+        """The ads settings, garbage (hand-edited config) replaced by defaults so tick() never crashes."""
+        cfg, d = self.config.data, DEFAULT_CONFIG
+
+        def num(k, lo, hi):
+            v = cfg.get(k)
+            ok = isinstance(v, (int, float)) and not isinstance(v, bool) and lo <= v <= hi
+            return v if ok else d[k]
+        items = cfg.get("ads_items")
+        return {"enabled": cfg.get("ads_enabled") is True,
+                "interval": _int_or(cfg.get("ads_interval_minutes"), d["ads_interval_minutes"], 1, 240),
+                "order": cfg.get("ads_order") if cfg.get("ads_order") in ("in_order", "shuffle") else d["ads_order"],
+                "timing": cfg.get("ads_timing") if cfg.get("ads_timing") in ("song_end", "interval") else d["ads_timing"],
+                "fade_down": num("ads_fade_down_seconds", 0, 60), "fade_up": num("ads_fade_up_seconds", 0, 60),
+                "gap": num("ads_gap_seconds", 0, 60), "max_wait": num("ads_max_wait_seconds", 0, 3600),
+                "items": items if isinstance(items, dict) else {}}
+
+    def ads_due(self):
+        c = self.ads_cfg()
+        return c["enabled"] and self.ads.music_seconds >= c["interval"] * 60
+
+    def _ads_phase(self, phase, now):
+        self.ads.phase, self.ads.t = phase, now
+
+    def ads_tick(self, now):
+        """True while an ad break owns playback (tick() must not touch it)."""
+        a, c = self.ads, self.ads_cfg()
+        if a.phase == "idle":
+            return self._ads_idle(now)
+        if a.phase == "fading_down":
+            if self.fade_step(now):
+                src = self.sources[a.src]
+                a.src_paused = False
+                if a.src != "radio":                # live radio keeps running at volume 0
+                    try:
+                        src.pause()
+                        a.src_paused = True
+                    except Exception as e:          # can't pause: keep it running muted, like radio
+                        log.info(f"ad break: {src.label} didn't pause ({e}); keeping it muted")
+                self._ads_phase("gap_in", now)
+            return True
+        if a.phase == "gap_in":
+            if now - a.t >= c["gap"]:
+                items = c["items"]
+                try:
+                    name = self.ad_picker.next(items, c["order"], a.last_ad)
+                except Exception as e:              # malformed hand-edited ads_items: skip this break
+                    log.warning(f"ad picker: {e}")
+                    name = None
+                if name is None:
+                    self._ads_phase("gap_out", now)
+                    return True
+                try:
+                    self.ad_player.play(name, _int_or(items[name].get("trim_db"), 0, -6, 6))
+                except Exception as e:
+                    log.warning(f"ad {name} didn't start: {e}")
+                    self._ads_phase("gap_out", now)
+                    return True
+                a.ad = name
+                event("info", f"ad break — {name}")
+                self._ads_phase("playing_ad", now)
+            return True
+        if a.phase == "playing_ad":
+            res = self.ad_player.result()
+            if res is None:
+                return True
+            if res == "done":
+                with self.config.lock:
+                    it = self.ads_cfg()["items"].get(a.ad)   # gone if deleted mid-ad
+                    if isinstance(it, dict):
+                        it["plays"] = _int_or(it.get("plays"), 0, 0) + 1
+                        it["last_played"] = now
+                        it["fails"] = 0
+                        self.config.save()
+                a.last_ad = a.ad
+            self._ads_phase("gap_out", now)
+            return True
+        if a.phase == "gap_out":
+            if now - a.t >= c["gap"]:
+                src = self.sources[a.src]
+                if a.src_paused:
+                    try:
+                        src.resume()
+                    except Exception as e:
+                        self.switch_to(a.src, f"resume after ad failed ({e}), restarting", volume=0)
+                    a.src_paused = False
+                self.start_fade([(a.src, 0, 100)], c["fade_up"], now)
+                self._ads_phase("fading_up", now)
+            return True
+        if a.phase == "fading_up":
+            if self.fade_step(now):
+                a.quiet_until = now + AD_QUIET_SECONDS
+                a.music_seconds = 0.0
+                a.due_since = a.marker = a.src = a.ad = None
+                a.last_tick = now
+                self._ads_phase("idle", now)
+            return True
+        return False
+
+    def _ads_idle(self, now):
+        a, c = self.ads, self.ads_cfg()
+        last, a.last_tick = a.last_tick, now
+        if not (self.playing and self.current and not self.paused):
+            return False
+        if last is not None:
+            a.music_seconds += max(0.0, min(now - last, AD_MAX_TICK_COUNT))
+        if not self.ads_due() or self.outage.phase not in ("none", "on_local"):
+            return False
+        if not any(isinstance(it, dict) and it.get("enabled") for it in c["items"].values()):
+            return False                            # nothing to play: no break, the timer keeps counting
+        src = self.sources[self.current]
+        if a.due_since is None:
+            a.due_since, a.marker = now, src.track_marker()
+        if c["timing"] != "interval":
+            rem = src.song_remaining()
+            if not ((rem is not None and rem <= AD_SONG_END_SECONDS) or src.track_marker() != a.marker
+                    or now - a.due_since >= c["max_wait"]):
+                return False
+        a.src, a.src_paused, a.ad = self.current, False, None
+        self.start_fade([(a.src, 100, 0)], c["fade_down"], now)
+        self._ads_phase("fading_down", now)
+        return True
+
     # ---- main loop step
     def tick(self):
         now = time.time()
@@ -2670,6 +2821,8 @@ class Engine:
         if self.cast_tick(now):
             return
         if self.outage_tick(now):
+            return
+        if self.ads_tick(now):
             return
         if not self.playing:
             if self.current:
@@ -2696,7 +2849,7 @@ class Engine:
         if self.paused:                          # paused on purpose: silence is expected, don't fail over
             return
         grace_end = self.started_at + cfg["startup_grace"]
-        if self.monitor.available and now > grace_end:
+        if self.monitor.available and now > grace_end and now >= self.ads.quiet_until:
             silent_for = now - max(self.monitor.last_sound, grace_end)
             if silent_for > cfg["silence_timeout"]:
                 self.fail(f"no audio for {int(silent_for)}s")
