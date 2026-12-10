@@ -682,6 +682,9 @@ def mpv_ipc(path, command, timeout=2.0):
         s.close()
 
 
+MPV_AUDIO_ARGS = ["--ao=pulse"]                  # audio output shared by every mpv instance (music sources and ads)
+
+
 def spawn(args, logname, env=None):
     os.makedirs(LOGDIR, exist_ok=True)
     logf = open(os.path.join(LOGDIR, logname + ".log"), "wb")
@@ -876,7 +879,7 @@ class MpvSource(Source):
         except FileNotFoundError:
             pass
         args = [self.mpv(), "--no-video", "--no-terminal", "--idle=no",
-                "--loop-playlist=inf", "--ao=pulse", f"--volume={volume}",
+                "--loop-playlist=inf", *MPV_AUDIO_ARGS, f"--volume={volume}",
                 "--msg-level=all=warn", "--input-ipc-server=" + self.sock(),
                 "--playlist=" + m3u] + (["--pause"] if paused else []) + self.extra_args()
         self.proc = spawn(args, self.key)
@@ -1158,7 +1161,7 @@ class RadioSource(MpvSource):
         with open(m3u, "w") as f:
             f.write("#EXTM3U\n" + st["ref"] + "\n")
         args = [self.mpv(), "--no-video", "--no-terminal", "--idle=no", "--loop-playlist=inf",
-                "--ao=pulse", f"--volume={volume}", "--msg-level=all=warn", "--cache=yes", "--cache-secs=15",
+                *MPV_AUDIO_ARGS, f"--volume={volume}", "--msg-level=all=warn", "--cache=yes", "--cache-secs=15",
                 "--input-ipc-server=" + self.sock(), "--playlist=" + m3u] + (["--pause"] if paused else [])
         self.proc = spawn(args, self.key)
         time.sleep(1.5)
@@ -1423,7 +1426,7 @@ class PandoraSource(MpvSource):
             os.unlink(self.sock())
         except FileNotFoundError:
             pass
-        args = [self.mpv(), "--no-video", "--no-terminal", "--idle=yes", "--ao=pulse", f"--volume={volume}",
+        args = [self.mpv(), "--no-video", "--no-terminal", "--idle=yes", *MPV_AUDIO_ARGS, f"--volume={volume}",
                 "--msg-level=all=warn", "--cache=yes", "--prefetch-playlist=yes",
                 "--input-ipc-server=" + self.sock()] + (["--pause"] if paused else [])
         self.proc = spawn(args, self.key)
@@ -2087,6 +2090,56 @@ class NetWatch:
 
     def state(self):
         return {"online": self.online, "up_since": self.up_since, "last_check": self.last_check}
+
+
+class AdPlayer:
+    """Plays one ad file in its own mpv process, loudness-normalised, so the music source is left alone."""
+
+    def __init__(self, cfg_fn, ads_dir=ADS_DIR):
+        self.cfg_fn = cfg_fn
+        self.ads_dir = ads_dir
+        self.proc = None
+
+    def sock(self):
+        return os.path.join(RUN, "ads.sock")
+
+    def play(self, name, trim_db):
+        self.stop()
+        self.proc = None
+        path = os.path.join(self.ads_dir, name)
+        if os.path.basename(name) != name or not os.path.isfile(path):
+            raise RuntimeError(f"ad file missing: {name}")
+        mpv = which("mpv")
+        if not mpv:
+            raise RuntimeError("mpv not found")
+        lufs = self.cfg_fn().get("ads_loudness_lufs", -16)
+        af = f"--af=lavfi=[loudnorm=I={lufs}:TP=-1.5:LRA=11,volume={trim_db}dB]"
+        try:
+            os.unlink(self.sock())
+        except OSError:
+            pass
+        args = [mpv, "--no-video", "--no-terminal", "--idle=no", "--keep-open=no", *MPV_AUDIO_ARGS,
+                "--volume=100", "--msg-level=all=warn", "--input-ipc-server=" + self.sock(), af, path]
+        try:
+            self.proc = spawn(args, "ads")
+        except OSError as e:
+            raise RuntimeError(f"could not start mpv: {e}")
+
+    def stop(self):
+        if self.proc is not None:
+            kill(self.proc)
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def result(self):
+        """None while running; "done" on a clean exit; "failed" otherwise (including never started)."""
+        if self.proc is None:
+            return "failed"
+        rc = self.proc.poll()
+        if rc is None:
+            return None
+        return "done" if rc == 0 else "failed"
 
 
 class Engine:
