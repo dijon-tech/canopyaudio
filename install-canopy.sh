@@ -2208,6 +2208,7 @@ class Engine:
         self.ads = AdState()
         self.ad_player = AdPlayer(lambda: self.config.data)
         self.ad_picker = AdPicker()
+        self.ads_reconcile()
         self.airplay = AirPlay(self, data_dir=DATA, run_dir=RUN)
         self.bt = BluetoothManager(self)            # started in run(): needs the system D-Bus
         probe = self.cast_probe()
@@ -2708,6 +2709,23 @@ class Engine:
                 "fade_down": num("ads_fade_down_seconds", 0, 60), "fade_up": num("ads_fade_up_seconds", 0, 60),
                 "gap": num("ads_gap_seconds", 0, 60), "max_wait": num("ads_max_wait_seconds", 0, 3600),
                 "items": items if isinstance(items, dict) else {}}
+
+    def ads_reconcile(self):
+        """ads_items matches the files in the ads folder (startup and the Rescan button)."""
+        cfg = self.config
+        with cfg.lock:
+            new = reconcile_ads(cfg.data.get("ads_items"), ads_files(ADS_DIR))
+            if new != cfg.data.get("ads_items"):
+                cfg.data["ads_items"] = new
+                cfg.save()
+
+    def ads_status(self):
+        c, a = self.ads_cfg(), self.ads
+        count = sum(1 for it in c["items"].values() if isinstance(it, dict) and it.get("enabled") is True)
+        return {"enabled": c["enabled"], "phase": a.phase,
+                "ad": os.path.splitext(a.ad)[0] if a.phase in BREAK_PHASES and a.ad else None,
+                "next_in": max(0, int(c["interval"] * 60 - a.music_seconds)) if c["enabled"] and a.phase == "idle" else None,
+                "enabled_count": count}
 
     def ads_due(self):
         c = self.ads_cfg()
@@ -3301,12 +3319,69 @@ class Engine:
             if self.current == cmd.get("source"):
                 self.stop_current()
                 self.last_reason = f"{SOURCE_LABELS[cmd['source']]} turned off or unlinked from web UI"
+        elif a == "ads_settings":
+            cfg = self.config
+            s = cmd.get("settings", cmd)
+            with cfg.lock:
+                d = cfg.data
+                was_on = d.get("ads_enabled") is True
+                if "enabled" in s:
+                    d["ads_enabled"] = s["enabled"] is True
+                if "interval_minutes" in s:
+                    v = s["interval_minutes"]
+                    try:
+                        v = int(v.strip()) if isinstance(v, str) else v     # "30" from a form
+                    except ValueError:
+                        pass
+                    d["ads_interval_minutes"] = _int_or(v, _int_or(d.get("ads_interval_minutes"), 15, 1, 240), 1, 240)
+                if s.get("order") in ("in_order", "shuffle"):
+                    d["ads_order"] = s["order"]
+                if s.get("timing") in ("song_end", "interval"):
+                    d["ads_timing"] = s["timing"]
+                if d["ads_enabled"] and not was_on:
+                    self.ads.music_seconds = 0.0        # turning ads on never plays one at once
+                cfg.save()
+            event("info", "ads settings saved")
+            return {"ok": True}
+        elif a == "ads_rescan":
+            self.ads_reconcile()
+            return {"ok": True}
+        elif a == "ads_update":
+            cfg = self.config
+            name = cmd.get("name")
+            with cfg.lock:
+                items = cfg.data.get("ads_items")
+                it = items.get(name) if isinstance(items, dict) else None
+                if not isinstance(it, dict):
+                    return {"ok": False, "error": "no such ad"}
+                if "enabled" in cmd:
+                    on = cmd["enabled"] is True
+                    if on and not it.get("enabled"):
+                        it["fails"] = 0
+                    it["enabled"] = on
+                if "trim_db" in cmd:
+                    try:
+                        it["trim_db"] = _int_or(cmd["trim_db"], it.get("trim_db", 0), -6, 6)
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+                if cmd.get("move") in ("up", "down"):
+                    names = sorted((n for n, v in items.items() if isinstance(v, dict)),
+                                   key=lambda n: _int_or(items[n].get("pos"), 0))
+                    i = names.index(name)
+                    j = i - 1 if cmd["move"] == "up" else i + 1
+                    if 0 <= j < len(names):
+                        names[i], names[j] = names[j], names[i]
+                    for pos, n in enumerate(names):
+                        items[n]["pos"] = pos
+                cfg.save()
+            return {"ok": True}
 
     # ---- synchronous commands (from HTTP thread)
     def command(self, cmd):
         a = cmd.get("action")
         cfg = self.config
-        if a in ("play", "pause", "resume", "toggle", "stop", "next", "prev"):
+        if a in ("play", "pause", "resume", "toggle", "stop", "next", "prev",
+                 "ads_settings", "ads_rescan", "ads_update"):
             reply = queue.Queue()                    # run on the engine loop, wait for the result
             self.cmdq.put({**cmd, "_reply": reply})
             try:
@@ -3638,6 +3713,7 @@ class Engine:
             "outage": {"phase": self.outage.phase, "online": self.net.online,
                        "since": int(now - self.outage.since) if self.outage.phase != "none" else 0,
                        "returning_to": SOURCE_LABELS.get(self.outage.ret_key), "enabled": bool(cfg["outage_enabled"])},
+            "ads": self.ads_status(),
             "events": list(EVENTS)[-15:][::-1],
             "cast": self.cast_status(now),
             "airplay": {"available": self.airplay.available(), "password_set": bool(self.airplay.password()),

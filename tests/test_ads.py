@@ -1,8 +1,11 @@
 """Store ads: the interval timer, the trigger and the break, driven through the real Engine.tick()
 by the simulation harness (simharness.py)."""
+from types import SimpleNamespace
+
 import pytest
 
 from conftest import item
+from test_source_hooks import eng as _real_eng  # noqa: F401
 from simharness import cmd, eng, events, sim  # noqa: F401  (eng/sim are fixtures)
 
 
@@ -97,7 +100,9 @@ def test_turning_on_does_not_play_at_once(sim):
     sim.play("pandora"); sim.ads(on=False, timing="interval")
     sim.run(1800)
     assert sim.adp.played == [] and sim.eng.ads.phase == "idle"
-    sim.ads(on=True, timing="interval")
+    sim.eng.ads.music_seconds = 1000.0                   # stale time counted before it was switched on
+    cmd(sim, "ads_settings", settings={"enabled": True, "timing": "interval"})
+    assert sim.eng.ads.music_seconds == 0.0
     sim.run(59)
     assert sim.eng.ads.phase == "idle" and sim.vol("pandora") == 100
     sim.run(2)
@@ -802,3 +807,108 @@ def test_restore_offline_with_buffer_no_jump(sim):
     assert sim.volume_jumps() == 0
     run_until(sim, lambda: sim.eng.current == "local" and settled(sim), limit=60)
     assert sim.volume_jumps() == 0
+
+
+# --------------------------------------------------------------------------- engine commands and status
+@pytest.fixture
+def ads_dir(sim, tmp_path, monkeypatch):
+    d = tmp_path / "ads"
+    d.mkdir()
+    monkeypatch.setattr(sim.E, "ADS_DIR", str(d))
+    return d
+
+
+def order(sim):
+    return [n for n, _ in sorted(sim.eng.config.data["ads_items"].items(), key=lambda kv: kv[1]["pos"])]
+
+
+def test_save_ads_settings_rejects_garbage(sim):
+    r = cmd(sim, "ads_settings", settings={"interval_minutes": "abc", "order": "loud", "timing": "interval"})
+    d = sim.eng.config.data
+    assert r["ok"] and d["ads_interval_minutes"] == 15 and d["ads_order"] == "in_order" and d["ads_timing"] == "interval"
+
+
+def test_interval_clamped(sim):
+    d = sim.eng.config.data
+    cmd(sim, "ads_settings", settings={"interval_minutes": 0}); assert d["ads_interval_minutes"] == 1
+    cmd(sim, "ads_settings", settings={"interval_minutes": 999}); assert d["ads_interval_minutes"] == 240
+    cmd(sim, "ads_settings", settings={"interval_minutes": "30"}); assert d["ads_interval_minutes"] == 30
+
+
+def test_settings_saved_and_partial(sim, monkeypatch):
+    saved = []
+    monkeypatch.setattr(sim.eng.config, "save", lambda: saved.append(1))
+    cmd(sim, "ads_settings", settings={"order": "shuffle"})
+    d = sim.eng.config.data
+    assert d["ads_order"] == "shuffle" and d["ads_enabled"] is False and saved
+
+
+def test_enable_resets_timer_only_on_off_to_on(sim):
+    sim.eng.ads.music_seconds = 500.0
+    cmd(sim, "ads_settings", settings={"enabled": True}); assert sim.eng.ads.music_seconds == 0.0
+    sim.eng.ads.music_seconds = 500.0
+    cmd(sim, "ads_settings", settings={"enabled": True, "order": "shuffle"}); assert sim.eng.ads.music_seconds == 500.0
+    cmd(sim, "ads_settings", settings={"enabled": False}); assert sim.eng.config.data["ads_enabled"] is False
+
+
+def test_update_move_up_down(sim):
+    sim.ads(on=False, items=["a.mp3", "b.mp3", "c.mp3"])
+    cmd(sim, "ads_update", name="c.mp3", move="up"); assert order(sim) == ["a.mp3", "c.mp3", "b.mp3"]
+    cmd(sim, "ads_update", name="a.mp3", move="down"); assert order(sim) == ["c.mp3", "a.mp3", "b.mp3"]
+    cmd(sim, "ads_update", name="c.mp3", move="up"); assert order(sim) == ["c.mp3", "a.mp3", "b.mp3"]   # edge: no-op
+    cmd(sim, "ads_update", name="b.mp3", move="down"); assert order(sim) == ["c.mp3", "a.mp3", "b.mp3"]
+
+
+def test_update_trim_clamped(sim):
+    sim.ads(on=False, items=["a.mp3"])
+    cmd(sim, "ads_update", name="a.mp3", trim_db=40); assert sim.eng.config.data["ads_items"]["a.mp3"]["trim_db"] == 6
+    cmd(sim, "ads_update", name="a.mp3", trim_db=-40); assert sim.eng.config.data["ads_items"]["a.mp3"]["trim_db"] == -6
+
+
+def test_update_reenable_resets_fails(sim):
+    sim.ads(on=False, items={"a.mp3": item(enabled=False, fails=3)})
+    cmd(sim, "ads_update", name="a.mp3", enabled=True)
+    it = sim.eng.config.data["ads_items"]["a.mp3"]
+    assert it["enabled"] is True and it["fails"] == 0
+
+
+def test_update_unknown_name(sim):
+    assert cmd(sim, "ads_update", name="x.mp3", enabled=False) == {"ok": False, "error": "no such ad"}
+
+
+def test_rescan_picks_up_new_files(sim, ads_dir):
+    sim.ads(on=False, items=["gone.mp3"])
+    (ads_dir / "new.mp3").write_bytes(b"x")
+    r = cmd(sim, "ads_rescan")
+    assert r["ok"] and list(sim.eng.config.data["ads_items"]) == ["new.mp3"]
+    assert sim.eng.config.data["ads_items"]["new.mp3"]["enabled"] is True
+
+
+@pytest.fixture
+def real_eng(_real_eng):
+    """An Engine with real sources, for status() (the sim's fake sources are too thin for it)."""
+    _real_eng.monitor = SimpleNamespace(available=False, level=0, last_sound=None, error=None)
+    return _real_eng
+
+
+def test_status_ads_block(real_eng):
+    st = real_eng.status()["ads"]
+    assert set(st) == {"enabled", "phase", "ad", "next_in", "enabled_count"}
+    assert st == {"enabled": False, "phase": "idle", "ad": None, "next_in": None, "enabled_count": 0}
+
+
+def test_status_next_in_and_count(real_eng):
+    real_eng.config.data.update(ads_enabled=True, ads_interval_minutes=1,
+                                ads_items={"a.mp3": item(), "b.mp3": item(enabled=False, pos=1)})
+    real_eng.ads.music_seconds = 20.0
+    st = real_eng.status()["ads"]
+    assert st["next_in"] == 40 and st["enabled_count"] == 1 and st["ad"] is None
+
+
+def test_status_ad_name_during_break(real_eng):
+    real_eng.config.data.update(ads_enabled=True, ads_items={"sale.mp3": item()})
+    real_eng.ads.phase, real_eng.ads.ad = "playing_ad", "sale.mp3"
+    st = real_eng.status()["ads"]
+    assert st["phase"] == "playing_ad" and st["ad"] == "sale" and st["next_in"] is None
+    real_eng.ads.phase = "restore"
+    assert real_eng.status()["ads"]["ad"] is None
