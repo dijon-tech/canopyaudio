@@ -728,6 +728,14 @@ class Source:
     def label(self):
         return SOURCE_LABELS[self.key]
 
+    def song_remaining(self):
+        """Seconds left in the current song, or None when unknown (live streams, errors)."""
+        return None
+
+    def track_marker(self):
+        """Opaque token that changes when the track changes, or None when unknown."""
+        return None
+
     @property
     def cfg(self):
         return self.engine.config.src(self.key)
@@ -821,6 +829,12 @@ class MpvSource(Source):
             mpv_ipc(self.sock(), ["set_property", "volume", pct])
         except OSError:
             pass
+
+    def song_remaining(self):
+        return self.mpv_prop("time-remaining")
+
+    def track_marker(self):
+        return f"{self.mpv_prop('playlist-pos')}|{self.mpv_prop('media-title')}"
 
     def buffer_seconds(self):
         cache = self.mpv_prop("demuxer-cache-duration")
@@ -970,9 +984,6 @@ class LocalSource(MpvSource):
     ALWAYS_SHUFFLE = True
     needs_internet = False
 
-    def song_remaining(self):
-        return self.mpv_prop("time-remaining")
-
     def track_pos(self):
         return self.mpv_prop("playlist-pos")
 
@@ -1077,6 +1088,12 @@ class RadioSource(MpvSource):
     def __init__(self, engine):
         super().__init__(engine)
         self.station = None
+
+    def song_remaining(self):
+        return None
+
+    def track_marker(self):
+        return self.mpv_prop("media-title") or None
 
     def art(self):
         logo = (self.station or {}).get("favicon") or None
@@ -1669,6 +1686,38 @@ class SpotifySource(Source):
             except requests.RequestException:
                 pass
         event("info", f"Spotify: playing '{pl['name']}' as {self.username() or '?'}")
+
+    def _status(self):
+        """go-librespot GET /status as a dict, or None when stopped, unavailable or unreadable."""
+        if not self.alive():
+            return None
+        try:
+            r = self.api("GET", "/status", timeout=3)
+            if r.status_code != 200:
+                return None
+            st = r.json()
+        except (requests.RequestException, ValueError):
+            return None
+        if not isinstance(st, dict) or st.get("stopped"):
+            return None
+        return st
+
+    def song_remaining(self):
+        # track.duration and track.position are milliseconds in go-librespot's /status
+        tr = (self._status() or {}).get("track")
+        if not isinstance(tr, dict):
+            return None
+        try:
+            dur, pos = float(tr["duration"]), float(tr["position"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if dur <= 0:
+            return None
+        return max(0.0, (dur - pos) / 1000.0)
+
+    def track_marker(self):
+        tr = (self._status() or {}).get("track")
+        return (tr.get("uri") or None) if isinstance(tr, dict) else None
 
     def now_playing(self):
         if not self.alive():

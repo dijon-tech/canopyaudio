@@ -84,6 +84,8 @@ def local(eng, monkeypatch, tmp_path):
 class GoLib:
     def __init__(self):
         self.calls = []
+        self.status = {}
+        self.status_code = 200
 
 
 @pytest.fixture
@@ -94,9 +96,12 @@ def golib(E, monkeypatch):
         status_code = 200
 
         def json(self):
-            return {}
+            return g.status if self_url[0].endswith("/status") else {}
+
+    self_url = [""]
 
     def fake_request(method, url, timeout=None, json=None, **kw):
+        self_url[0] = url
         g.calls.append((method, url[url.index("/player"):] if "/player" in url else url, json))
         return Resp()
 
@@ -267,3 +272,77 @@ def test_spotify_start_default_sets_no_pause(E, golib, spotify):
 def test_switch_to_passes_volume_and_paused(E, eng, rec_source):
     eng.switch_to("local", "t", volume=0, paused=True)
     assert rec_source.start_kw == {"volume": 0, "paused": True}
+
+
+def test_mpv_song_remaining(E, ipc, pandora):
+    ipc.props = {"time-remaining": 42.5}
+    assert pandora.song_remaining() == 42.5
+
+
+def test_mpv_song_remaining_unknown(E, ipc, pandora):
+    ipc.props = {}
+    assert pandora.song_remaining() is None
+
+
+def test_radio_has_no_song_remaining(E, ipc, radio):
+    ipc.props = {"time-remaining": 9.0}
+    assert radio.song_remaining() is None
+
+
+def test_source_defaults_are_none(E, eng):
+    class S(E.Source):
+        pass
+    s = S(eng)
+    assert s.song_remaining() is None and s.track_marker() is None
+
+
+def test_mpv_track_marker_changes_with_track(E, ipc, local, monkeypatch):
+    monkeypatch.setattr(type(local), "alive", lambda self: True)
+    ipc.props = {"playlist-pos": 3, "media-title": "x"}
+    m1 = local.track_marker()
+    ipc.props["playlist-pos"] = 4
+    assert local.track_marker() != m1
+
+
+def test_radio_marker_is_icy_title(E, ipc, radio):
+    ipc.props = {"media-title": "Artist - Song"}
+    assert radio.track_marker() == "Artist - Song"
+
+
+def test_radio_marker_none_without_title(E, ipc, radio):
+    ipc.props = {}
+    assert radio.track_marker() is None
+
+
+def _spot_status(**tr):
+    return {"stopped": False, "paused": False,
+            "track": dict({"uri": "spotify:track:1", "duration": 200000, "position": 150000}, **tr)}
+
+
+def test_spotify_song_remaining_and_marker(E, golib, spotify, monkeypatch):
+    monkeypatch.setattr(type(spotify), "alive", lambda self: True)
+    golib.status = _spot_status()
+    assert spotify.song_remaining() == 50
+    assert spotify.track_marker() == "spotify:track:1"
+
+
+def test_spotify_hooks_none_when_stopped(E, golib, spotify, monkeypatch):
+    monkeypatch.setattr(type(spotify), "alive", lambda self: True)
+    golib.status = dict(_spot_status(), stopped=True)
+    assert spotify.song_remaining() is None and spotify.track_marker() is None
+
+
+def test_spotify_hooks_none_on_bad_status(E, golib, spotify, monkeypatch):
+    monkeypatch.setattr(type(spotify), "alive", lambda self: True)
+    golib.status = {}
+    assert spotify.song_remaining() is None and spotify.track_marker() is None
+    golib.status = _spot_status(duration=0)
+    assert spotify.song_remaining() is None
+
+
+def test_spotify_hooks_none_on_request_error(E, monkeypatch, spotify):
+    monkeypatch.setattr(type(spotify), "alive", lambda self: True)
+    def boom(*a, **k):
+        raise requests.ConnectionError("down")
+    monkeypatch.setattr(E.requests, "request", boom)
+    assert spotify.song_remaining() is None and spotify.track_marker() is None
