@@ -107,3 +107,38 @@ def test_find_release_missing_or_incomplete(U):
     s = FakeSession({url: FakeResponse(200, api_release("3.4.1", assets=("install-canopy.sh",)))})
     with pytest.raises(U.UpdateCheckError):
         U.find_release("dijon-tech/canopyaudio", "3.4.0", "3.4.1", s)
+
+
+# --------------------------------------------------------------------------- going back to stable from a beta
+def _rs(U, *specs):
+    from conftest import api_release
+    return U.releases_from_api([api_release(v, prerelease=p) for v, p in specs])
+
+
+def test_rollback_offers_newest_stable_even_if_older(U):
+    rs = _rs(U, ("3.4.1", False), ("3.4.0", False), ("26.12.1301-beta.1", True), ("26.12.1301-beta.2", True))
+    rel, rollback = U.pick_offer(rs, "26.12.1301-beta.1", "stable")
+    assert (rel.version, rollback) == ("3.4.1", True)
+
+
+def test_newer_stable_is_a_normal_update(U):
+    rs = _rs(U, ("26.12.1501", False), ("3.4.1", False))
+    rel, rollback = U.pick_offer(rs, "26.12.1301-beta.1", "stable")
+    assert (rel.version, rollback) == ("26.12.1501", False)
+
+
+@pytest.mark.parametrize("installed,channel", [("26.12.1301-beta.1", "beta"), ("26.12.1301-beta.1", "test"),
+                                               ("3.4.1", "stable"), ("26.12.1501", "stable")])
+def test_no_rollback_on_beta_channel_or_stable_box(U, installed, channel):
+    rs = _rs(U, ("3.4.1", False), ("3.4.0", False))
+    assert U.pick_rollback(rs, installed, channel) is None
+
+
+def test_no_rollback_without_a_finished_release(U):
+    assert U.pick_offer(_rs(U, ("26.12.1301-beta.2", True)), "26.12.1301-beta.1", "stable") == (None, False)
+
+
+@pytest.mark.parametrize("v,pre", [("26.12.1301-beta.1", True), ("3.4.0-test.2", True), ("3.4.1", False),
+                                   ("unknown", False)])
+def test_is_prerelease(U, v, pre):
+    assert U.is_prerelease(v) is pre

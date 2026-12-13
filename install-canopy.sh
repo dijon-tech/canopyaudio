@@ -25,7 +25,7 @@ APP_DIR=/opt/streamer
 DATA_DIR=/var/lib/streamer
 MUSIC_DIR=/srv/music
 SVC_USER=streamer
-CANOPY_VERSION="26.12.1301-beta.1"
+CANOPY_VERSION="26.12.1301-beta.2"
 CANOPY_REPO="${CANOPY_REPO:-dijon-tech/canopyaudio}"
 
 log()  { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
@@ -5050,6 +5050,33 @@ def pick_update(releases, installed, channel):
     return max(ok, key=lambda r: parse_version(r.version)) if ok else None
 
 
+def is_prerelease(version):
+    """True for a beta (or old -test) version; False for a finished release or anything unreadable."""
+    try:
+        return parse_version(version)[3] != FINAL
+    except ValueError:
+        return False
+
+
+def pick_rollback(releases, installed, channel):
+    """A box on a beta with beta releases turned off: the newest finished release, even when it's older
+    than the beta, so the admin can go back to stable. None otherwise (or when there's no finished release)."""
+    if channel in BETA_CHANNELS or not is_prerelease(installed):
+        return None
+    stable = [r for r in releases if not r.prerelease and r.version != installed]
+    return max(stable, key=lambda r: parse_version(r.version)) if stable else None
+
+
+def pick_offer(releases, installed, channel):
+    """(release, rollback) the Updates page offers: a newer release for the channel, else, on a beta with
+    beta releases off, the newest finished release as a rollback. (None, False) when there's nothing."""
+    rel = pick_update(releases, installed, channel)
+    if rel:
+        return rel, False
+    rel = pick_rollback(releases, installed, channel)
+    return (rel, True) if rel else (None, False)
+
+
 def _get_json(url, version, session, timeout):
     if session is None:
         import requests as session
@@ -6878,10 +6905,11 @@ def check_updates(force):
             return _UPD["result"]
     res = {"ok": True, "installed": APP_VERSION, "available": None, "error": None, "checked": now}
     try:
-        rel = updates.pick_update(updates.fetch_releases(APP_REPO, APP_VERSION), APP_VERSION, update_channel())
+        rel, rollback = updates.pick_offer(updates.fetch_releases(APP_REPO, APP_VERSION), APP_VERSION,
+                                           update_channel())
         if rel:
             res["available"] = {"version": rel.version, "published": rel.published[:10], "notes": rel.notes,
-                                "prerelease": rel.prerelease}
+                                "prerelease": rel.prerelease, "rollback": rollback}
     except updates.UpdateCheckError:
         res.update(ok=False, error=UPDATE_NET_DOWN)
     with _UPD_LOCK:
@@ -8680,6 +8708,13 @@ cat > /opt/streamer/templates/updates.html <<'STREAMER_EOF_UPDATES_HTML'
   <div id="upd-result">
   {% if r and not r.ok %}
     <div class="flash err" role="status">{{ r.error }}</div>
+  {% elif r and r.available and r.available.rollback %}
+    <h2>You're on a beta release</h2>
+    <p><b class="mono">{{ installed }}</b> is a beta, and beta releases are turned off on this box. The latest stable release is <b class="mono">{{ r.available.version }}</b>{% if r.available.published %} (published {{ r.available.published }}){% endif %}.</p>
+    <p class="small mut">Switching back installs that stable release. Settings, logins, accounts, theme and songs are kept, but features that are newer than it stop showing until you update again. Music stops for a moment while it restarts.</p>
+    {% if r.available.notes %}<details><summary class="small">What's in {{ r.available.version }}</summary><div class="upd-notes">{{ r.available.notes }}</div></details>{% endif %}
+    <div class="row" style="margin-top:12px"><button class="primary" id="upd-go" data-v="{{ r.available.version }}" data-rollback="1">Switch to stable {{ r.available.version }}</button></div>
+    <p class="small mut">Or turn <b>Include beta releases</b> back on below to stay on betas.</p>
   {% elif r and r.available %}
     <h2>{{ r.available.version }} is available</h2>
     <p class="small mut">{% if r.available.published %}Published {{ r.available.published }}{% endif %}{% if r.available.prerelease %} · <span class="pill warn">beta</span>{% endif %}</p>
@@ -8724,13 +8759,17 @@ $('upd-check').onclick=async()=>{
 $('upd-beta').onchange=async e=>{
   $('upd-msg').textContent='Saving…';
   try{ const r=await (await post('/system/update/channel',{beta:e.target.checked})).json();
-       $('upd-msg').textContent=r.ok?'Saved. Check for updates to see what’s available.':(r.error||'That didn’t work.');
-       if(!r.ok) e.target.checked=!e.target.checked;
+       if(!r.ok){ $('upd-msg').textContent=r.error||'That didn’t work.'; e.target.checked=!e.target.checked; return; }
+       $('upd-msg').textContent='Saved. Checking for updates…';
+       try{ await post('/system/update/check'); }catch(err){}
+       location.reload();
   }catch(err){ $('upd-msg').textContent='That didn’t work.'; e.target.checked=!e.target.checked; }
 };
 const go=$('upd-go');
 if(go) go.onclick=async()=>{
-  const v=go.dataset.v; go.disabled=true; $('upd-msg').textContent='Starting…';
+  const v=go.dataset.v;
+  if(go.dataset.rollback && !confirm('Switch this box back to stable '+v+'?')) return;
+  go.disabled=true; $('upd-msg').textContent='Starting…';
   let r; try{ r=await (await post('/system/update/apply',{version:v})).json(); }catch(e){ r={ok:false,error:'That didn’t work. Try again.'}; }
   if(!r.ok){ $('upd-msg').textContent=r.error||'That didn’t work.'; go.disabled=false; return; }
   watch(v);
@@ -8738,7 +8777,7 @@ if(go) go.onclick=async()=>{
 $('upd-again').onclick=()=>location.reload();
 function watch(v){
   $('upd-main').hidden=true; $('upd-chan').hidden=true; $('upd-progress').hidden=false;
-  $('upd-ptitle').textContent='Updating to '+v+'… this can take up to 30 minutes on small boxes';
+  $('upd-ptitle').textContent=(go&&go.dataset.rollback?'Switching back to ':'Updating to ')+v+'… this can take up to 30 minutes on small boxes';
   const started=Date.now(), LABEL={downloading:'Downloading…',verifying:'Checking the download…',installing:'Installing…'};
   const tick=async()=>{
     if(Date.now()-started>45*60*1000){ $('upd-pstate').textContent='Still working — check System → Logs'; return; }
@@ -13992,6 +14031,7 @@ FILE_VERSION = re.compile(rb'^CANOPY_VERSION="([^"\n]*)"$', re.M)
 E_VERSION = "that isn't a valid version"
 E_RUNNING = "an update is already running"
 E_TESTS_OFF = "beta releases are off on this box"
+E_ROLLBACK = "a beta can only go back to the newest stable release"
 E_MISSING = "this release is missing its installer"
 E_CHECKSUM = "download didn't match its checksum"
 E_DISK = "not enough disk space for the update"
@@ -14169,7 +14209,9 @@ def apply(version, env):
     retry = (version == installed and last.get("version") == version and
              (last.get("state") == "failed" or
               (last.get("state") == "installing" and not env.unit_active("canopy-update-"))))
-    if not (updates.is_newer(version, installed) or retry):
+    rollback = (not updates.is_newer(version, installed) and not retry and updates.is_prerelease(installed)
+                and channel(env) == "stable" and not updates.is_prerelease(version))
+    if not (updates.is_newer(version, installed) or retry or rollback):
         raise Fail(f"already on {installed} — nothing newer to install")
     lockf = open(env.lock, "a")
     try:
@@ -14179,13 +14221,20 @@ def apply(version, env):
             raise Fail(E_RUNNING)
         if read_status(env).get("state") == "installing" and env.unit_active("canopy-update-"):
             raise Fail(E_RUNNING)
-        return _apply_locked(version, installed, env)
+        return _apply_locked(version, installed, env, rollback=rollback)
     finally:
         lockf.close()
 
 
-def _apply_locked(version, installed, env):
+def _apply_locked(version, installed, env, rollback=False):
     rp = repo(env)
+    if rollback:                     # going back from a beta: only ever to the newest finished release
+        try:
+            rb = updates.pick_rollback(updates.fetch_releases(rp, installed, env.session), installed, "stable")
+        except updates.UpdateCheckError as e:
+            raise Fail(E_NET) from e
+        if rb is None or rb.version != version:
+            raise Fail(E_ROLLBACK)
     try:
         rel = updates.find_release(rp, installed, version, env.session)
     except updates.UpdateCheckError as e:
@@ -14201,7 +14250,7 @@ def _apply_locked(version, installed, env):
     if env.free_bytes(str(work)) < MIN_FREE:
         raise Fail(E_DISK)
 
-    log_line(env, f"== update {installed} -> {version} ({rp})")
+    log_line(env, f"== {'back to stable' if rollback else 'update'} {installed} -> {version} ({rp})")
     write_status(env, "downloading", version=version)
     try:
         for p in work.iterdir():
