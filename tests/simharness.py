@@ -218,6 +218,7 @@ class Sim:
         eng.net = self.net
         eng.monitor = FakeMon(clock.t)
         eng.config.data = E.deepcopy(E.DEFAULT_CONFIG)
+        eng.config.data["priority"] = [k for k in eng.config.data["priority"] if k in self.sources]
         eng.playing = True
         eng.volume_applied = True
         eng.last_promote = clock.t

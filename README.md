@@ -8,7 +8,7 @@
 
 Canopy Audio turns a spare PC, mini PC or Raspberry Pi into an always-on music box for the speakers in a room, an office, a shop or a whole building. You control it from a web page on any phone or computer on the same network.
 
-- **Many sources, with automatic failover.** Plays Spotify, Pandora, internet radio, YouTube Music and an offline music library. If the current source goes silent, it switches to the next one in your priority list. When the higher source is healthy again, it switches back.
+- **Many sources, with automatic failover.** Plays Spotify, Pandora, internet radio, YouTube Music, your own music server (Navidrome and other Subsonic servers) and an offline music library. If the current source goes silent, it switches to the next one in your priority list. When the higher source is healthy again, it switches back.
 - **Casting from phones.** AirPlay 2 (Apple Music and any iPhone app) and Bluetooth can take over the speakers. When the phone stops, the normal sources pick up again. Casting is off until an admin sets an AirPlay password and turns it on.
 - **Album art everywhere.** Every source shows artwork, and radio songs get a cover lookup.
 - **Station search.** Find and add internet radio stations from the web page.
@@ -65,6 +65,7 @@ Good choices include an old office PC or laptop, or a used mini PC (Dell OptiPle
 | Spotify | **Spotify Premium** (free accounts can't play on speaker devices) |
 | Pandora | A Pandora account; US only; Plus or Premium recommended |
 | YouTube Music | Public playlists work without an account; Premium plus a cookies file for no ads and private playlists |
+| Media Server | Your own Navidrome, or any Subsonic API server (Gonic, Airsonic, Nextcloud Music, Ampache…), and a login on it |
 
 ## Install
 
@@ -106,7 +107,7 @@ Open **System → Updates** and click **Check for updates**.
 
 **What an update keeps:** the port, the `.local` name, settings, logins, streaming accounts, the theme (including a logo uploaded on **System → Theme**) and every song (USB and uploaded). An update never changes the network settings. A logo that came from the USB stick goes back to the built-in one, so upload it on **System → Theme** if you want it kept.
 
-**Include test builds:** test builds are early versions for trying new features. Leave this off on boxes people rely on.
+**Include beta releases:** beta releases are early versions for trying new features. Leave this off on boxes people rely on. (Earlier versions called these "test builds"; a box that had them turned on keeps getting betas.)
 
 **Daily check:** once a day the box looks for an update and puts a dot on **System** if one is out. It never installs anything on its own. Turn it off on **System → Settings**.
 
@@ -139,7 +140,7 @@ The full update log is at `/var/log/canopy-update.log`.
 | Menu | What's there |
 |---|---|
 | **Now Playing** | Album art, play/pause, skip and volume, plus the cast banner when a phone is casting. Admins set the **source order** here. On Internet Radio, the buttons are previous station / play-pause / next station. |
-| **Sources** | **Casting** (AirPlay password, on/off, Bluetooth pairing and connect) and then one tab per source in play order. Each tab holds that source's status, Test button, account (admin), and playlists or stations. **Internet Radio** has station search. **Local Library** lets you upload and remove songs. |
+| **Sources** | **Casting** (AirPlay password, on/off, Bluetooth pairing and connect) and then one tab per source in play order. Each tab holds that source's status, Test button, account (admin), and playlists or stations. **Internet Radio** has station search. **Media Server** logs in to your music server and adds its playlists, starred songs and random mixes. **Local Library** lets you upload and remove songs. |
 | **System** (admin) | **Settings** (playback, failover, daily update check), **Theme** (name, address, logo, colors), **Network**, **Users**, **Logs** and **Updates**. |
 
 Click your name to change your password.
@@ -156,6 +157,19 @@ Click your name to change your password.
   - Bluetooth is A2DP audio only, so calls stay on the phone.
 - **When casting ends,** the normal source resumes after a few seconds. You can change that delay on **System → Settings**.
 - **Stopping a cast:** any logged-in user can press **Stop cast**.
+
+## Media Server (Navidrome and other Subsonic servers)
+
+Play the music you already keep on a home server. On **Sources → Media Server**, an admin enters the server address (for example `http://192.168.1.10:4533` or `https://music.example.com`), a username and a password, then clicks **Test & save**.
+
+- **Works with:** Navidrome, and any server with the Subsonic API: Gonic, Airsonic(-Advanced), Nextcloud Music, Ampache, Supysonic, LMS, Funkwhale.
+- **What it plays:** click **Add from server** and pick your server's playlists, **Starred songs**, a **Random mix** of the whole library, or a random mix of one genre. A random mix keeps drawing new songs, so it doesn't repeat.
+- **Library:** if the server has more than one music library, pick one (or all) for random mixes and starred songs.
+- **Controls:** **Previous** goes back a song, or to the start of the song after 3 seconds. **Next** skips.
+- **Stream quality:** *Original* suits a server on your network. Pick 320, 192 or 128 kbps for a server reached over a slow internet upload.
+- **Report plays to the server:** on by default, so play counts and "recently played" stay right. Tip: give the box its own user on the server, without admin rights.
+- **Internet outages:** a server on your own network keeps playing when the internet goes down. One reached over the internet fades to offline music like the streaming services.
+- **Security:** the password is kept only on the box (mode 600). Each request to the server uses a one-time salted token, not the password, unless the server can't do tokens. Then use an `https://` address.
 
 ## Offline music
 
@@ -226,14 +240,14 @@ Versions are `YY.MM.DDNN` (year, month, day + that day's release number, e.g. `2
 To publish:
 
 1. Change `CANOPY_VERSION`.
-   - Test builds use `<version>-test.N` (for example `26.12.0901-test.1`), which sorts before the release.
+   - Beta releases use `<version>-beta.N` (for example `26.12.1301-beta.1`), which sorts before the release. Older pre-releases used `-test.N`; those tags still work.
    - Optionally, add notes in `docs/releases/<version>.md`.
 2. Commit and push to `main`.
 3. On GitHub, open **Actions → release → Run workflow** (branch `main`). Pushing a tag like `v26.12.0901` from git does the same thing.
 4. GitHub Actions does the rest:
    - It runs the checks and confirms the tag matches `CANOPY_VERSION`.
    - It publishes the release with `install-canopy.sh`, its `.sha256` and a USB zip.
-   - A `-test.N` tag is marked **pre-release**, so only boxes with **Include test builds** see it.
+   - A `-beta.N` tag is marked **pre-release**, so only boxes with **Include beta releases** see it.
    - A finished release needs a `LICENSE` file in the repo.
 
 To run the checks locally: `pip install flask requests waitress pillow mutagen pytest`, then `pytest`, `bash -n install-canopy.sh` and `shellcheck -S error install-canopy.sh`.

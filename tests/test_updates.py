@@ -15,12 +15,14 @@ def U(extracted):
                                  ("3.4.0", "4.0.0"), ("3.4.0-test.9", "3.4.0-test.10"),
                                  ("3.4.1", "26.12.0701"), ("26.12.0701", "26.12.0702"),
                                  ("26.12.0702", "26.12.1501"), ("26.12.1501", "27.01.0301"),
-                                 ("26.12.1501-test.1", "26.12.1501")])
+                                 ("26.12.1501-test.1", "26.12.1501"),
+                                 ("3.4.0-beta.1", "3.4.0-beta.2"), ("3.4.0-beta.9", "3.4.0"),
+                                 ("26.12.1001-test.1", "26.12.1301-beta.1"), ("26.12.1301-beta.1", "26.12.1301")])
 def test_ordering(U, a, b):
     assert U.parse_version(a) < U.parse_version(b) and U.is_newer(b, a) and not U.is_newer(a, b)
 
 
-@pytest.mark.parametrize("bad", ["3.4", "3.4.0-beta", "3.04.0x", "", "3.4.0;rm -rf /", "v", "3.4.0\n", "3.4.0-test."])
+@pytest.mark.parametrize("bad", ["3.4", "3.4.0-beta", "3.4.0-alpha.1", "3.4.0-beta.", "3.04.0x", "", "3.4.0;rm -rf /", "v", "3.4.0\n", "3.4.0-test."])
 def test_rejects_bad(U, bad):
     with pytest.raises(ValueError):
         U.parse_version(bad)
@@ -43,6 +45,11 @@ def test_stable_never_offers_prerelease(U, api_items):
 
 def test_pick_ignores_older_and_same(U, api_items):
     assert U.pick_update(U.releases_from_api(api_items), "3.4.1-test.1", "test") is None
+
+
+def test_beta_channel_offers_prereleases(U, api_items):
+    rs = U.releases_from_api(api_items)
+    assert U.pick_update(rs, "3.4.0", "beta").version == "3.4.1-test.1"
 
 
 def test_skips_drafts_and_missing_assets(U, api_items_broken):   # Review Focus 1
