@@ -109,6 +109,8 @@ Open **System → Updates** and click **Check for updates**.
 
 **Include beta releases:** beta releases are early versions for trying new features. Leave this off on boxes people rely on. (Earlier versions called these "test builds"; a box that had them turned on keeps getting betas.)
 
+**Going back to stable:** if a box is on a beta and you turn **Include beta releases** off, the Updates page offers **Switch to stable** with the newest finished release, even if it's older than the beta. Settings, logins, accounts, theme and songs are kept. Features newer than that release stop showing until you update again. The box can only go back to the newest stable release, never to an older one.
+
 **Daily check:** once a day the box looks for an update and puts a dot on **System** if one is out. It never installs anything on its own. Turn it off on **System → Settings**.
 
 **How it's protected:**

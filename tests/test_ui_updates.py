@@ -219,3 +219,30 @@ def test_daily_loop_respects_setting(ui_mod, monkeypatch):
     with pytest.raises(SystemExit):
         ui_mod._daily_loop()
     assert calls == [] and sleeps[1] == 86400 and 0 <= sleeps[0] < 86400
+
+
+# --------------------------------------------------------------------------- back to stable from a beta
+def _on_beta(monkeypatch, ui, channel, items):
+    monkeypatch.setattr(ui, "APP_VERSION", "26.12.1301-beta.1")
+    monkeypatch.setattr(ui, "update_channel", lambda: channel)
+    monkeypatch.setattr(ui.updates, "fetch_releases", lambda repo, version, session=None, timeout=8.0:
+                        ui.updates.releases_from_api(items))
+
+
+def test_beta_box_with_betas_off_is_offered_stable(admin_client, ui_mod, monkeypatch):
+    _on_beta(monkeypatch, ui_mod, "stable", [api_release("3.4.1"), api_release("26.12.1301-beta.1", prerelease=True)])
+    r = ui_mod.check_updates(force=True)
+    assert r["available"]["version"] == "3.4.1" and r["available"]["rollback"] is True
+    html = admin_client.get("/updates").text
+    assert "You're on a beta release" in html and "Switch to stable 3.4.1" in html and 'data-rollback="1"' in html
+    assert admin_client.post("/system/update/apply", json={"version": "3.4.1"}, headers=FETCH).status_code != 409
+
+
+def test_beta_box_with_betas_on_gets_no_rollback(admin_client, ui_mod, monkeypatch):
+    _on_beta(monkeypatch, ui_mod, "beta", [api_release("3.4.1"), api_release("26.12.1301-beta.1", prerelease=True)])
+    assert ui_mod.check_updates(force=True)["available"] is None
+    assert "Switch to stable" not in admin_client.get("/updates").text
+
+
+def test_normal_update_is_not_a_rollback(ui_mod, monkeypatch, releases_341):
+    assert ui_mod.check_updates(force=True)["available"]["rollback"] is False
