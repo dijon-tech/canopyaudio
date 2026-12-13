@@ -137,9 +137,9 @@ def test_channel_switch_clears_cache_and_saves(admin_client, ui_mod, monkeypatch
     monkeypatch.setattr(ui_mod, "eng", lambda action, timeout=30, **kw: saved.append((action, kw)) or {"ok": True})
     admin_client.post("/system/update/check")
     assert ui_mod._UPD["result"] is not None
-    r = admin_client.post("/system/update/channel", json={"test": True})
+    r = admin_client.post("/system/update/channel", json={"beta": True})
     assert r.json["ok"] is True
-    assert saved == [("save_settings", {"settings": {"update_channel": "test"}})]
+    assert saved == [("save_settings", {"settings": {"update_channel": "beta"}})]
     assert ui_mod._UPD["result"] is None
 
 

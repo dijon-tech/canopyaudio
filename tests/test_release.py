@@ -45,7 +45,7 @@ def test_bad_tag_fails(repo_with, tag):
 
 def test_real_installer_version_is_valid():
     r = subprocess.run(["bash", "tools/release-check.sh", "--print-version"], cwd=ROOT, capture_output=True, text=True)
-    assert r.returncode == 0 and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-test\.[0-9]+)?", r.stdout.strip())
+    assert r.returncode == 0 and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?", r.stdout.strip())
 
 
 def test_workflow_requires_license_for_final():
@@ -60,7 +60,7 @@ def test_release_notes_exist():
 
 def test_readme_has_updates_section():
     t = (ROOT / "README.md").read_text()
-    assert "## Updates" in t and "installer-previous.sh" in t and "Include test builds" in t
+    assert "## Updates" in t and "installer-previous.sh" in t and "Include beta releases" in t
 
 
 def test_license_present_and_names_dijontech():
@@ -99,7 +99,7 @@ def test_release_can_be_started_from_the_actions_tab():
     assert "workflow_dispatch:" in wf
     assert '--target "$GITHUB_SHA"' in wf                    # gh creates the tag at this commit
     assert "refs/heads/main" in wf                           # button only publishes from main
-    assert 'docs/releases/${V%%-test.*}.md' in wf            # test builds reuse the X.Y.Z notes
+    assert 'docs/releases/${V%%-*}.md' in wf                 # beta releases reuse the X.Y.Z notes
 
 
 # --------------------------------------------------------------------------- Run workflow from a branch (test builds only)
@@ -119,6 +119,12 @@ def test_test_build_can_run_from_a_branch(repo_with):
     r, out = _tag_step(repo_with("3.4.1-test.1"), "refs/heads/feature/3.4.1-web-port")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "tag=v3.4.1-test.1" in out and "kind=prerelease" in out
+
+
+def test_beta_release_can_run_from_a_branch(repo_with):
+    r, out = _tag_step(repo_with("26.12.1301-beta.1"), "refs/heads/feature/media-server")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "tag=v26.12.1301-beta.1" in out and "kind=prerelease" in out
 
 
 def test_finished_release_still_needs_main(repo_with):

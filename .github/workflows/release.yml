@@ -3,7 +3,7 @@ on:
   push:
     tags: ['v*']
   # Actions tab -> release -> "Run workflow": publishes the version in install-canopy.sh, creating its
-  # v-tag, so no git tag has to be pushed by hand. Finished releases from main; test builds from any branch.
+  # v-tag, so no git tag has to be pushed by hand. Finished releases from main; beta releases from any branch.
   workflow_dispatch:
 
 permissions:
@@ -24,9 +24,9 @@ jobs:
         run: |
           VER=$(bash tools/release-check.sh --print-version)
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            # test builds (X.Y.Z-test.N) may run from any branch; finished releases only from main
+            # beta releases (X.Y.Z-beta.N; older X.Y.Z-test.N) may run from any branch; finished releases only from main
             case "$VER" in
-              *-test.*) ;;
+              *-beta.*|*-test.*) ;;
               *) [ "$GITHUB_REF" = refs/heads/main ] || { echo "Run finished releases from the main branch"; exit 1; } ;;
             esac
             TAG="v$VER"
@@ -67,7 +67,7 @@ jobs:
         run: |
           args=(--title "Canopy Audio $V" --target "$GITHUB_SHA")
           if [ -f "docs/releases/$V.md" ]; then args+=(--notes-file "docs/releases/$V.md")
-          elif [ -f "docs/releases/${V%%-test.*}.md" ]; then args+=(--notes-file "docs/releases/${V%%-test.*}.md")
+          elif [ -f "docs/releases/${V%%-*}.md" ]; then args+=(--notes-file "docs/releases/${V%%-*}.md")
           elif [ "$GITHUB_EVENT_NAME" = push ]; then args+=(--notes-from-tag)
           else args+=(--notes "Canopy Audio $V"); fi
           [ "$KIND" = prerelease ] && args+=(--prerelease)

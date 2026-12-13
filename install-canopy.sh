@@ -25,7 +25,7 @@ APP_DIR=/opt/streamer
 DATA_DIR=/var/lib/streamer
 MUSIC_DIR=/srv/music
 SVC_USER=streamer
-CANOPY_VERSION="26.12.1001-test.1"
+CANOPY_VERSION="26.12.1301-beta.1"
 CANOPY_REPO="${CANOPY_REPO:-dijon-tech/canopyaudio}"
 
 log()  { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
@@ -396,6 +396,7 @@ import requests
 from airplay import AirPlay
 from bt import BluetoothManager
 from art import ArtCache, itunes_lookup, local_art, parse_radio_title
+import mediaserver
 
 def _read_version(path=os.environ.get("CANOPY_VERSION_FILE", "/opt/streamer/VERSION")):
     try:
@@ -423,7 +424,7 @@ AUDIO_EXT = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".wma", "
 ADS_EXT = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav"}          # same set the web UI accepts for uploads
 
 SOURCE_LABELS = {"spotify": "Spotify", "pandora": "Pandora", "radio": "Internet Radio",
-                 "ytmusic": "YouTube Music", "local": "Local Library"}
+                 "ytmusic": "YouTube Music", "mediaserver": "Media Server", "local": "Local Library"}
 
 # Pandora partner keys (the public Android-client keys pianobar/pydora also use). If Pandora ever
 # rotates them, the engine fetches the current ones from the pandora-apidoc page automatically.
@@ -456,7 +457,7 @@ DEFAULT_CONFIG = {
     "device_name": "Canopy Audio",
     "boot_behavior": "always",          # always | resume | stopped
     "playing": True,
-    "priority": ["spotify", "pandora", "radio", "ytmusic", "local"],
+    "priority": ["spotify", "pandora", "radio", "ytmusic", "mediaserver", "local"],
     "silence_timeout": 20,               # seconds of silence before failover
     "silence_threshold": 150,            # RMS (s16) below this counts as silence
     "startup_grace": 45,                 # seconds a source gets to start making sound
@@ -467,7 +468,7 @@ DEFAULT_CONFIG = {
     "cast_enabled": False,               # AirPlay / Bluetooth casting (admin switch)
     "cast_grace_seconds": 10,            # wait this long after a cast ends before resuming
     "radio_art_lookup": True,            # look up album art for radio songs (iTunes Search API)
-    "update_channel": "stable",          # stable | test (System -> Updates: "Include test builds")
+    "update_channel": "stable",          # stable | beta (System -> Updates: "Include beta releases"; old boxes saved "test")
     "update_daily_check": True,          # look for an update once a day (never installs on its own)
     "outage_enabled": True,              # fade to offline music when the internet drops
     "outage_check_seconds": 5,           # how often NetWatch probes the internet
@@ -489,6 +490,7 @@ DEFAULT_CONFIG = {
     "ads_max_wait_seconds": 180,         # play the ad anyway after waiting this long for a song end (config file only)
     "ads_loudness_lufs": -16,            # ad loudness target (config file only)
     "ads_items": {},                     # file name -> {enabled, pos, trim_db, plays, last_played, fails}
+    "mediaserver_internet": "auto",      # auto | yes | no: is the media server reached over the internet? (config file only)
     "sources": {
         "spotify": {"enabled": True, "shuffle": True, "active": 0, "playlists": [],
                     "auth_mode": "device_auth"},
@@ -496,6 +498,10 @@ DEFAULT_CONFIG = {
                     "email": "", "password": "", "quality": "high"},
         "radio": {"enabled": True, "shuffle": False, "active": 0, "playlists": DEFAULT_STATIONS},
         "ytmusic": {"enabled": True, "shuffle": True, "active": 0, "playlists": []},
+        "mediaserver": {"enabled": True, "shuffle": True, "active": 0, "playlists": [],
+                        "type": "subsonic", "url": "", "username": "", "password": "", "auth": "token",
+                        "server_name": "", "server_version": "", "libraries": [], "library": "",
+                        "quality": "original", "report_plays": True},
         "local": {"enabled": True, "shuffle": True, "active": 0,
                   "playlists": [{"name": "Music Offline", "ref": OFFLINE_DIR}]},
     },
@@ -978,6 +984,348 @@ class YTMusicSource(MpvSource):
             return True, "ok"
         except Exception as e:
             return False, str(e)
+
+
+class MediaServerSource(MpvSource):
+    """Media Server: the user's own music server (Navidrome and other Subsonic API servers) through an
+    adapter from mediaserver.py. mpv plays one stream URL per song. Random mixes are topped up from the
+    server as they play, so they never loop the same batch; playlists and starred songs loop like other
+    sources. A server on the local network keeps playing through an internet outage."""
+    key = "mediaserver"
+    TOPUP_AT = 10                    # fetch more random songs when this few are left
+    MAX_ENTRIES = 400                # mpv playlist cap: the oldest played songs are dropped
+    RECENT = 500                     # don't repeat these many recent songs in a random mix
+    PREV_RESTART = 3                 # Previous restarts the song after this many seconds
+    LAN_TTL = 600                    # re-check whether the server is on the LAN this often
+    REPORT_AFTER = 240               # report a play after 50% or this many seconds
+
+    def __init__(self, engine):
+        super().__init__(engine)
+        self.lock = threading.RLock()
+        self.by_url = {}             # stream URL -> mediaserver.Song
+        self.ref = None
+        self.recent = deque(maxlen=self.RECENT)
+        self.topping = False
+        self.err = ""
+        self._adapter = None
+        self._adapter_for = None
+        self._lan = (None, 0.0, None)              # (url, checked at, True/False/None)
+        self._lan_busy = False
+        self.cur_url = None
+        self.reported_done = False
+        self.reportq = queue.Queue(maxsize=50)
+        self._report_err_at = 0.0
+        self._reporter = None
+
+    # ---- account
+    def adapter(self):
+        c = self.cfg
+        ident = (c.get("type"), c.get("url"), c.get("username"), c.get("password"), c.get("auth"))
+        with self.lock:
+            if self._adapter is None or self._adapter_for != ident:
+                self._adapter = mediaserver.make_adapter(c)
+                self._adapter_for = ident
+            return self._adapter
+
+    def keep_auth(self, ad):
+        """The adapter switched to password auth (error 41): remember it so the next start skips the retry."""
+        if ad.auth != self.cfg.get("auth", "token"):
+            with self.engine.config.lock:
+                self.cfg["auth"] = ad.auth
+                self.engine.config.save()
+            self._adapter_for = (self.cfg.get("type"), self.cfg.get("url"), self.cfg.get("username"),
+                                 self.cfg.get("password"), self.cfg.get("auth"))
+
+    def has_login(self):
+        c = self.cfg
+        return bool(c.get("url") and c.get("username") and c.get("password"))
+
+    def configured(self):
+        ok, msg = super().configured()
+        if not ok:
+            return ok, msg
+        if not self.has_login():
+            return False, "log in to your media server (Sources → Media Server)"
+        return True, ""
+
+    # ---- internet or LAN
+    @property
+    def needs_internet(self):
+        mode = self.engine.config.data.get("mediaserver_internet", "auto")
+        if mode == "yes":
+            return True
+        if mode == "no":
+            return False
+        url = self.cfg.get("url", "")
+        if not url:
+            return True
+        cached_url, at, val = self._lan
+        if cached_url != url or time.time() - at > self.LAN_TTL:
+            self.refresh_lan(url)
+            cached_url, at, val = self._lan
+        return val is not True if cached_url == url else True
+
+    def refresh_lan(self, url, block=False):
+        """Work out (in the background: DNS can hang during an outage) whether the server is on the LAN.
+        Until the first answer the server counts as an internet one, unless its address alone says LAN."""
+        try:
+            host = urllib.parse.urlsplit(url).hostname or ""
+        except ValueError:
+            host = ""
+        quick = mediaserver.host_is_lan(host, resolve=False)
+        if quick is not None or not host:
+            self._lan = (url, time.time(), quick)
+            return
+        if self._lan[0] != url:
+            self._lan = (url, time.time(), None)
+        if self._lan_busy:
+            return
+
+        def work():
+            try:
+                val = mediaserver.host_is_lan(host)
+                if val is None and self._lan[0] == url:
+                    val = self._lan[2]               # DNS failed: keep the last answer
+                self._lan = (url, time.time(), val)
+            finally:
+                self._lan_busy = False
+        self._lan_busy = True
+        if block:
+            work()
+        else:
+            threading.Thread(target=work, daemon=True).start()
+
+    # ---- playlist
+    def is_random(self):
+        return mediaserver.is_random(self.ref)
+
+    def arrange(self, items):
+        if self.is_random():
+            return items                             # already random
+        return super().arrange(items)
+
+    def extra_args(self):
+        args = ["--prefetch-playlist=yes"]
+        if self.is_random():
+            args.append("--loop-playlist=no")        # the top-up keeps a random mix going
+        return args
+
+    def fetch(self, ref, limit=None, exclude=()):
+        ad = self.adapter()
+        try:
+            songs = ad.songs(ref, self.cfg.get("library", ""), limit=limit, exclude=exclude)
+        finally:
+            self.keep_auth(ad)
+        q = self.cfg.get("quality", "original")
+        out = []
+        with self.lock:
+            for s in songs:
+                u = ad.stream_url(s, q)
+                self.by_url[u] = s
+                out.append(u)
+        return out
+
+    def build_playlist(self, ref):
+        self.ref = ref
+        with self.lock:
+            self.by_url.clear()
+        self.cur_url = None
+        try:
+            urls = self.fetch(ref, exclude=tuple(self.recent) if self.is_random() else ())
+        except mediaserver.MediaServerError as e:
+            self.err = e.message
+            raise RuntimeError(e.message)
+        self.err = ""
+        return urls
+
+    def start(self, volume=100, paused=False):
+        self.ensure_reporter()
+        super().start(volume=volume, paused=paused)
+
+    def stop(self):
+        super().stop()
+        self.cur_url = None
+
+    def song(self):
+        path = self.mpv_prop("path")
+        with self.lock:
+            return self.by_url.get(path) if path else None
+
+    def topup(self):
+        """Append another batch to a random mix (background thread)."""
+        try:
+            urls = self.fetch(self.ref, exclude=tuple(self.recent))
+            for u in urls:
+                mpv_ipc(self.sock(), ["loadfile", u, "append"])
+        except (mediaserver.MediaServerError, OSError) as e:
+            msg = getattr(e, "message", None) or str(e)
+            if msg != self.err:
+                event("warning", f"{self.label}: couldn't add more songs ({mediaserver.redact(msg)})")
+            self.err = msg
+        finally:
+            self.topping = False
+
+    def start_topup(self, block=False):
+        if self.topping or not self.is_random():
+            return
+        self.topping = True
+        if block:
+            self.topup()
+        else:
+            threading.Thread(target=self.topup, daemon=True).start()
+
+    def trim(self, pos, count):
+        """Keep mpv's playlist under MAX_ENTRIES by dropping the oldest songs that already played."""
+        drop = min(count - self.MAX_ENTRIES, pos)
+        for _ in range(max(0, drop)):
+            try:
+                r = mpv_ipc(self.sock(), ["playlist-remove", 0])
+            except OSError:
+                return
+            if not r or r.get("error") != "success":
+                return
+        if drop > 0:
+            with self.lock:                          # forget URLs mpv no longer has
+                keep = set()
+                n = self.mpv_prop("playlist-count") or 0
+                for i in range(int(n)):
+                    u = self.mpv_prop(f"playlist/{i}/filename")
+                    if u:
+                        keep.add(u)
+                if keep:
+                    self.by_url = {u: s for u, s in self.by_url.items() if u in keep}
+
+    def tick(self):
+        if not self.alive():
+            return
+        path = self.mpv_prop("path")
+        if path and path != self.cur_url:
+            self.cur_url = path
+            self.reported_done = False
+            s = self.by_url.get(path)
+            if s:
+                self.recent.append(s.id)
+                self.report(s, False)
+        if path and not self.reported_done:
+            s = self.by_url.get(path)
+            tp = self.mpv_prop("time-pos")
+            if s and isinstance(tp, (int, float)) and not isinstance(tp, bool):
+                need = min(max(s.duration * 0.5, 1), self.REPORT_AFTER) if s.duration else self.REPORT_AFTER
+                if tp >= need:
+                    self.reported_done = True
+                    self.report(s, True)
+        if self.is_random():
+            pos, count = self.mpv_prop("playlist-pos"), self.mpv_prop("playlist-count")
+            if isinstance(pos, int) and isinstance(count, int) and pos >= 0:
+                if count - pos - 1 <= self.TOPUP_AT:
+                    self.start_topup()
+                elif count > self.MAX_ENTRIES:
+                    self.trim(pos, count)
+
+    # ---- now playing
+    def now_playing(self):
+        s = self.song()
+        if s:
+            return f"{s.artist} – {s.title}" if s.artist and s.title else (s.title or s.artist or None)
+        return super().now_playing()
+
+    def art(self):
+        s = self.song()
+        if not s:
+            return None
+        try:
+            c = self.adapter().cover(s)
+        except mediaserver.MediaServerError:
+            return None
+        return {"url": c[0], "key": c[1], "square": True} if c else None
+
+    # ---- controls
+    def next(self):
+        if self.is_random():
+            pos, count = self.mpv_prop("playlist-pos"), self.mpv_prop("playlist-count")
+            if isinstance(pos, int) and isinstance(count, int) and pos >= count - 1:
+                self.start_topup(block=True)         # never skip into silence
+        return super().next()
+
+    def prev(self):
+        """Like any music app: past the first 3 s, back to the start of the song; otherwise the song before
+        (a looping playlist wraps to its last song; a random mix stops at the first song it played)."""
+        if not self.alive():
+            raise RuntimeError("the player isn't running")
+        tp = self.mpv_prop("time-pos")
+        pos, count = self.mpv_prop("playlist-pos"), self.mpv_prop("playlist-count")
+        restart = isinstance(tp, (int, float)) and not isinstance(tp, bool) and tp > self.PREV_RESTART
+        if not restart and isinstance(pos, int) and isinstance(count, int) and count > 0:
+            if pos > 0:
+                target = pos - 1
+            elif not self.is_random() and count > 1:
+                target = count - 1
+            else:
+                target = None
+            if target is not None:
+                try:
+                    r = mpv_ipc(self.sock(), ["playlist-play-index", target])
+                except OSError as e:
+                    raise RuntimeError(f"player not responding ({e})")
+                if r and r.get("error") == "success":
+                    return "previous song"
+        try:
+            r = mpv_ipc(self.sock(), ["seek", 0, "absolute"])
+        except OSError as e:
+            raise RuntimeError(f"player not responding ({e})")
+        if not r or r.get("error") != "success":
+            raise RuntimeError("player refused to go back")
+        self.cur_url = None                          # the restarted song counts as a new play
+        return "back to the start of the song"
+
+    # ---- play reporting
+    def ensure_reporter(self):
+        if self._reporter is None or not self._reporter.is_alive():
+            self._reporter = threading.Thread(target=self._report_loop, daemon=True)
+            self._reporter.start()
+
+    def report(self, song, finished):
+        if not self.cfg.get("report_plays", True):
+            return
+        self.ensure_reporter()
+        try:
+            self.reportq.put_nowait((self.adapter(), song, finished))
+        except (queue.Full, mediaserver.MediaServerError):
+            pass
+
+    def _report_loop(self):
+        while True:
+            ad, song, finished = self.reportq.get()
+            try:
+                ad.report(song, finished)
+            except Exception as e:
+                if time.time() - self._report_err_at > 600:
+                    self._report_err_at = time.time()
+                    log.info(f"{self.label}: play report failed: {mediaserver.redact(e)}")
+
+    # ---- health
+    def precheck(self):
+        ok, msg = self.eligible()
+        if not ok:
+            return ok, msg
+        pl = self.active_playlist()
+        ad = self.adapter()
+        try:
+            info = ad.ping()
+            n = len(ad.songs(pl["ref"], self.cfg.get("library", ""), limit=1 if mediaserver.is_random(pl["ref"]) else None))
+        except mediaserver.MediaServerError as e:
+            self.err = e.message
+            return False, e.message
+        finally:
+            self.keep_auth(ad)
+        if not n:
+            return False, f"'{pl['name']}' has no songs"
+        self.err = ""
+        what = "songs available" if mediaserver.is_random(pl["ref"]) else f"{n} song{'s' if n != 1 else ''}"
+        return True, f"{info.name} answered · '{pl['name']}': {what}"
+
+    def log_tail(self):
+        return mediaserver.redact(super().log_tail())
 
 
 class LocalSource(MpvSource):
@@ -2198,7 +2546,7 @@ class Engine:
         os.makedirs(RUN, exist_ok=True)
         self.config = Config(CONFIG_PATH)
         self.sources = {s.key: s for s in (SpotifySource(self), PandoraSource(self), RadioSource(self),
-                                                YTMusicSource(self), LocalSource(self))}
+                                                YTMusicSource(self), MediaServerSource(self), LocalSource(self))}
         self.current = None
         self.starting = False
         self.started_at = 0.0
@@ -2424,6 +2772,16 @@ class Engine:
             out.append(("tuner.pandora.com", 443))
         if srcs.get("ytmusic", {}).get("enabled", True):
             out.append(("music.youtube.com", 443))
+        ms = self.sources.get("mediaserver")
+        msc = srcs.get("mediaserver", {})
+        if ms is not None and msc.get("enabled", True) and msc.get("url") and ms.needs_internet:
+            try:                                # a LAN server must never count as "the internet is up"
+                u = urllib.parse.urlsplit(msc["url"])
+                port = u.port or {"https": 443, "http": 80}.get(u.scheme)
+            except ValueError:
+                u, port = None, None
+            if u is not None and u.hostname and port:
+                out.append((u.hostname, port))
         return out
 
     def outage_busy(self):
@@ -3119,7 +3477,7 @@ class Engine:
             u = itunes_lookup(*spec["lookup"])
             h = c.fetch(u) if u else None
         if not h and spec.get("url"):
-            h = c.fetch(spec["url"], square=spec.get("square", False))
+            h = c.fetch(spec["url"], square=spec.get("square", False), key=spec.get("key"))
         if not h and spec.get("fallback_url"):
             h = c.fetch(spec["fallback_url"])
         return h
@@ -3329,7 +3687,7 @@ class Engine:
                 return {"ok": False, "error": "nothing is playing"}
             src = self.sources[self.current]
             if not hasattr(src, "prev"):
-                return {"ok": False, "error": "previous only works on Internet Radio (it goes back a station)"}
+                return {"ok": False, "error": f"Previous isn't available for {src.label}"}
             now = time.time()
             if self.ads.phase == "playing_ad":          # like Skip: ends the ad, the station stays
                 return self.ads_skip(now)
@@ -3563,6 +3921,8 @@ class Engine:
                 ref = spotify_uri(ref)
             elif k == "pandora":
                 ref = pandora_station_ref(ref)
+            elif k == "mediaserver" and not mediaserver.valid_ref(ref):
+                return {"ok": False, "error": "pick items with \"Add from server\""}
             with cfg.lock:
                 pls = cfg.src(k)["playlists"]
                 if any(p["ref"] == ref for p in pls):
@@ -3607,7 +3967,9 @@ class Engine:
                                   ("outage_fade_seconds", 1, 30), ("outage_buffer_margin", 3, 60),
                                   ("outage_fadein_seconds", 1, 30), ("outage_return_fade_seconds", 1, 30)):
                     cfg.data[k] = min(hi, max(lo, cfg.data[k]))
-                if cfg.data["update_channel"] not in ("stable", "test"):
+                if cfg.data["update_channel"] == "test":        # saved by versions before beta releases
+                    cfg.data["update_channel"] = "beta"
+                if cfg.data["update_channel"] not in ("stable", "beta"):
                     cfg.data["update_channel"] = "stable"
                 if cfg.data["boot_behavior"] not in ("always", "resume", "stopped"):
                     cfg.data["boot_behavior"] = "always"
@@ -3689,6 +4051,91 @@ class Engine:
                 return {"ok": True, "stations": self.sources["pandora"].stations()}
             except Exception as e:
                 return {"ok": False, "error": str(e)}
+        if a == "mediaserver_set_account":
+            ms = self.sources["mediaserver"]
+            kind = cmd.get("type") or "subsonic"
+            if kind not in mediaserver.ADAPTERS:
+                return {"ok": False, "error": "unknown server type"}
+            try:
+                url = mediaserver.normalize_url(cmd.get("url"))
+            except mediaserver.MediaServerError as e:
+                return {"ok": False, "error": e.message}
+            user = str(cmd.get("username") or "").strip()
+            pw = str(cmd.get("password") or "")
+            if not user:
+                return {"ok": False, "error": "username is required"}
+            old = dict(cfg.src("mediaserver"))
+            same_login = url == old.get("url") and user == old.get("username")
+            if not pw:
+                if not (same_login and old.get("password")):
+                    return {"ok": False, "error": "password is required"}
+                pw = old["password"]
+            trial = {"type": kind, "url": url, "username": user, "password": pw,
+                     "auth": old.get("auth", "token") if same_login else "token"}
+            try:
+                ad = mediaserver.make_adapter(trial)
+                info = ad.ping()
+                libs = ad.libraries()
+            except mediaserver.MediaServerError as e:
+                return {"ok": False, "error": e.message}
+            with cfg.lock:
+                c = cfg.src("mediaserver")
+                changed = any(c.get(k) != v for k, v in (("type", kind), ("url", url), ("username", user),
+                                                         ("password", pw)))
+                c.update(type=kind, url=url, username=user, password=pw, auth=ad.auth,
+                         server_name=info.name, server_version=info.version,
+                         libraries=[{"id": l.id, "name": l.name} for l in libs])
+                if c.get("library") and c["library"] not in {l.id for l in libs}:
+                    c["library"] = ""
+                cfg.save()
+            ms.err = ""
+            ms.refresh_lan(url)
+            host = urllib.parse.urlsplit(url).hostname
+            event("info", f"Media Server: logged in to {info.name} at {host}")
+            if changed:
+                self.cmdq.put({"action": "restart_if_current", "source": "mediaserver",
+                               "reason": "media server login changed"})
+            self.cmdq.put({"action": "reconcile_priority"})
+            what = f"{info.name} {info.version}".strip()
+            return {"ok": True, "count": len(libs),
+                    "msg": f"Connected to {what} · {len(libs)} librar{'y' if len(libs) == 1 else 'ies'}"}
+        if a == "mediaserver_forget":
+            self.cmdq.put({"action": "stop_source", "source": "mediaserver"})
+            with cfg.lock:
+                cfg.src("mediaserver").update(url="", username="", password="", auth="token", server_name="",
+                                              server_version="", libraries=[], library="", playlists=[],
+                                              active=0)
+                cfg.save()
+            self.sources["mediaserver"].err = ""
+            event("info", "Media Server: login removed from this box")
+            return {"ok": True}
+        if a == "mediaserver_items":
+            ms = self.sources["mediaserver"]
+            if not ms.has_login():
+                return {"ok": False, "error": "log in to your media server first"}
+            ad = ms.adapter()
+            try:
+                items = ad.items()
+            except mediaserver.MediaServerError as e:
+                return {"ok": False, "error": e.message}
+            finally:
+                ms.keep_auth(ad)
+            return {"ok": True, "items": [{"ref": i.ref, "name": i.name, "count": i.count, "kind": i.kind}
+                                          for i in items]}
+        if a == "mediaserver_set_options":
+            with cfg.lock:
+                c = cfg.src("mediaserver")
+                old = (c.get("library", ""), c.get("quality", "original"))
+                lib = str(cmd.get("library") or "")
+                if lib and lib not in {str(l.get("id")) for l in c.get("libraries") or []}:
+                    return {"ok": False, "error": "unknown library"}
+                q = cmd.get("quality") if cmd.get("quality") in mediaserver.QUALITY else "original"
+                c.update(library=lib, quality=q, report_plays=cmd.get("report_plays") is True)
+                cfg.save()
+            if (lib, q) != old:
+                self.cmdq.put({"action": "restart_if_current", "source": "mediaserver",
+                               "reason": "media server settings changed"})
+            return {"ok": True}
         if a == "radio_test":
             return {"ok": True, "results": self.sources["radio"].test_all()}
         if a == "test_source":
@@ -3741,10 +4188,13 @@ class Engine:
             })
         sp = self.sources["spotify"]
         pd = self.sources["pandora"]
+        ms = self.sources["mediaserver"]
+        msc = cfg["sources"]["mediaserver"]
         vol, muted = self.sink_state()
         return {
             "version": VERSION, "playing": self.playing, "current": self.current, "starting": self.starting,
             "current_label": SOURCE_LABELS.get(self.current, ""),
+            "can_prev": bool(self.current and hasattr(self.sources.get(self.current), "prev")),
             "since": int(now - self.started_at) if self.current else 0,
             "now_playing": self.np, "art": self.np_art if self.current else None,
             "last_reason": self.last_reason,
@@ -3763,6 +4213,16 @@ class Engine:
             "ytmusic": {"cookies": os.path.exists(YT_COOKIES), "updating": self.ytdlp_updating},
             "pandora": {"installed": pd.lib_ok(), "email": pd.account()[0], "has_password": bool(pd.account()[1]),
                         "quality": cfg["sources"]["pandora"].get("quality", "high"), "error": pd.err},
+            "mediaserver": {"configured": ms.has_login(), "type": msc.get("type", "subsonic"),
+                            "type_label": mediaserver.TYPE_LABELS.get(msc.get("type", "subsonic"), ""),
+                            "types": mediaserver.TYPE_LABELS,
+                            "url": msc.get("url", ""), "username": msc.get("username", ""),
+                            "has_password": bool(msc.get("password")),
+                            "server_name": msc.get("server_name", ""), "server_version": msc.get("server_version", ""),
+                            "libraries": msc.get("libraries") or [], "library": msc.get("library", ""),
+                            "quality": msc.get("quality", "original"), "report_plays": msc.get("report_plays", True),
+                            "lan": bool(msc.get("url")) and not ms.needs_internet,
+                            "password_sent": msc.get("auth") == "enc", "error": ms.err},
             "settings": {k: cfg[k] for k in ("device_name", "boot_behavior", "silence_timeout",
                                              "silence_threshold", "startup_grace", "retry_minutes",
                                              "cooldown_seconds", "sink", "cast_grace_seconds",
@@ -3926,18 +4386,20 @@ class ArtCache:
             pass
         return p
 
-    def fetch(self, url, square=False):
-        """Download url (once) and return its hash, or None if it isn't a usable image."""
+    def fetch(self, url, square=False, key=None):
+        """Download url (once) and return its hash, or None if it isn't a usable image. key, when given,
+        names the image in the cache instead of the URL (for URLs that change every time, e.g. signed ones)."""
         if not url or not url.startswith(("http://", "https://")):
             return None
-        h = self.key_hash(url)
+        key = key or url
+        h = self.key_hash(key)
         if self.path(h):
             return h
-        if time.time() - self.failed.get(url, 0) < 600:
+        if time.time() - self.failed.get(key, 0) < 600:
             return None
         data = self._download(url)
-        if data is None or self.put_bytes(data, key=url, square=square) is None:
-            self.failed[url] = time.time()
+        if data is None or self.put_bytes(data, key=key, square=square) is None:
+            self.failed[key] = time.time()
             if len(self.failed) > 500:
                 self.failed.clear()
             return None
@@ -4179,23 +4641,348 @@ def search(q, country="US", limit=40, session=None, servers=None):
         return out
     raise SearchUnavailable(f"station directory unreachable ({last})")
 STREAMER_EOF_RADIO_SEARCH_PY
+
+cat > /opt/streamer/mediaserver.py <<'STREAMER_EOF_MEDIASERVER_PY'
+#!/usr/bin/env python3
+"""Canopy Audio — media server adapters.
+
+One adapter per kind of server, all with the same small interface, so the engine's Media Server source
+plays any of them the same way: mpv gets a stream URL per song. v1 has the Subsonic API adapter, which
+covers Navidrome, Gonic, Airsonic(-Advanced), Nextcloud Music, Ampache, Supysonic, LMS and Funkwhale.
+
+Every request carries a fresh salted token (t = md5(password + salt)), never the password itself, unless
+the server refuses tokens (Subsonic error 41, e.g. LDAP users); then the password goes hex-encoded
+("enc:"). Stream and cover URLs carry those parameters too, so anything that writes a URL into a log or
+an event goes through redact() first.
+"""
+import hashlib
+import ipaddress
+import re
+import secrets
+import socket
+import urllib.parse
+from dataclasses import dataclass
+
+import requests
+
+API_VERSION = "1.16.1"
+CLIENT = "CanopyAudio"
+TIMEOUT = 8.0
+BATCH = 200                       # songs per random-mix request (Subsonic allows up to 500)
+GENRES_MAX = 40                   # genres offered on the import page, biggest first
+
+QUALITY = {                       # stream quality setting -> extra stream parameters
+    "original": {},
+    "320": {"format": "mp3", "maxBitRate": "320"},
+    "192": {"format": "mp3", "maxBitRate": "192"},
+    "128": {"format": "mp3", "maxBitRate": "128"},
+}
+
+_SECRET = re.compile(r"((?:^|[?&;\s])(?:t|s|p|u)=)[^&\s\"'<>]*")
+_REF = re.compile(r"^(playlist:[^\s]{1,200}|starred|random|random:genre:.{1,100})$")
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")         # carrier-grade NAT, also Tailscale
+
+
+def redact(text):
+    """Hide every auth parameter (t, s, p, u) in a URL or a log line."""
+    return _SECRET.sub(r"\1***", str(text or ""))
+
+
+def valid_ref(ref):
+    return isinstance(ref, str) and bool(_REF.match(ref))
+
+
+def is_random(ref):
+    return isinstance(ref, str) and (ref == "random" or ref.startswith("random:"))
+
+
+class MediaServerError(Exception):
+    """A server call failed. kind: auth, unreachable, tls, not_server, denied, not_found, bad_url, other."""
+
+    def __init__(self, message, kind="other"):
+        super().__init__(message)
+        self.message = message
+        self.kind = kind
+
+
+@dataclass
+class ServerInfo:
+    name: str
+    version: str
+
+
+@dataclass
+class Library:
+    id: str
+    name: str
+
+
+@dataclass
+class Item:
+    ref: str
+    name: str
+    count: int = None
+    kind: str = "playlist"        # playlist | starred | random | genre
+
+
+@dataclass
+class Song:
+    id: str
+    title: str
+    artist: str
+    album: str
+    duration: int
+    cover_id: str
+
+
+def normalize_url(url):
+    """'music.example.com/rest/' -> 'https://music.example.com'. Keeps a path prefix (/navidrome)."""
+    url = str(url or "").strip()
+    if url and "://" not in url:
+        url = "http://" + url
+    p = urllib.parse.urlsplit(url)
+    if p.scheme not in ("http", "https") or not p.hostname:
+        raise MediaServerError("Enter the server address, like http://192.168.1.10:4533 or https://music.example.com",
+                               "bad_url")
+    if p.username or p.password or p.query or p.fragment:
+        raise MediaServerError("Enter just the server address, without a login, ? or #", "bad_url")
+    path = p.path.rstrip("/")
+    if path.endswith("/rest"):
+        path = path[:-5]
+    return urllib.parse.urlunsplit((p.scheme, p.netloc, path.rstrip("/"), "", ""))
+
+
+def _ip_is_lan(ip):
+    return ip.is_private or ip.is_loopback or ip.is_link_local or (ip.version == 4 and ip in _CGNAT)
+
+
+def host_is_lan(host, resolve=True):
+    """True if the host is on the local network, False if it's on the internet, None if it can't be told
+    (the name doesn't resolve). A name counts as local only when every address it resolves to is local."""
+    host = (host or "").strip().strip("[]").rstrip(".").lower()
+    if not host:
+        return None
+    try:
+        return _ip_is_lan(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    if host.endswith(".local") or "." not in host:
+        return True
+    if not resolve:
+        return None
+    try:
+        addrs = {a[4][0] for a in socket.getaddrinfo(host, None)}
+    except (OSError, UnicodeError):
+        return None
+    try:
+        return bool(addrs) and all(_ip_is_lan(ipaddress.ip_address(a.split("%")[0])) for a in addrs)
+    except ValueError:
+        return None
+
+
+class Adapter:
+    """What the Media Server source needs from a server. Every method may raise MediaServerError."""
+    kind = ""
+    label = ""
+
+    def ping(self):                                            # -> ServerInfo
+        raise NotImplementedError
+
+    def libraries(self):                                       # -> [Library]
+        raise NotImplementedError
+
+    def items(self):                                           # -> [Item] for the import page
+        raise NotImplementedError
+
+    def songs(self, ref, library="", limit=None, exclude=()):  # -> [Song]
+        raise NotImplementedError
+
+    def stream_url(self, song, quality="original"):           # -> str
+        raise NotImplementedError
+
+    def cover(self, song):                                     # -> (url, cache_key) or None
+        raise NotImplementedError
+
+    def report(self, song, finished):                          # play reporting ("scrobble")
+        raise NotImplementedError
+
+
+class SubsonicAdapter(Adapter):
+    kind = "subsonic"
+    label = "Subsonic / Navidrome"
+
+    def __init__(self, url, username, password, auth="token", session=None, timeout=TIMEOUT):
+        self.base = normalize_url(url)
+        self.host = urllib.parse.urlsplit(self.base).hostname or ""
+        self.username = str(username or "")
+        self.password = str(password or "")
+        self.auth = "enc" if auth == "enc" else "token"
+        self.session = session or requests.Session()
+        self.timeout = timeout
+
+    # ---- requests
+    def auth_params(self):
+        if self.auth == "enc":
+            return {"u": self.username, "p": "enc:" + self.password.encode().hex()}
+        salt = secrets.token_hex(6)
+        return {"u": self.username, "t": hashlib.md5((self.password + salt).encode()).hexdigest(), "s": salt}
+
+    def _params(self, params):
+        out = {"v": API_VERSION, "c": CLIENT, "f": "json", **self.auth_params()}
+        out.update({k: v for k, v in params.items() if v not in (None, "")})
+        return out
+
+    def url(self, method, **params):
+        """A ready-to-use URL (stream, cover art) with fresh auth parameters."""
+        return f"{self.base}/rest/{method}?" + urllib.parse.urlencode(self._params(params))
+
+    def call(self, method, **params):
+        try:
+            r = self.session.get(f"{self.base}/rest/{method}", params=self._params(params), timeout=self.timeout)
+        except requests.exceptions.SSLError as e:
+            raise MediaServerError("The server's HTTPS certificate isn't trusted", "tls") from e
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            raise MediaServerError(f"Can't reach the server at {self.base}", "unreachable") from e
+        except requests.exceptions.RequestException as e:
+            raise MediaServerError(f"Request to the server failed ({e.__class__.__name__})", "unreachable") from e
+        try:
+            body = r.json()["subsonic-response"]
+            if not isinstance(body, dict):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise MediaServerError("That address doesn't look like a Subsonic/Navidrome server "
+                                   "(check the port, or try adding or removing a path like /navidrome)",
+                                   "not_server") from None
+        if body.get("status") == "ok":
+            return body
+        err = body.get("error") if isinstance(body.get("error"), dict) else {}
+        code = err.get("code")
+        if code == 41 and self.auth == "token":       # token auth not supported (LDAP users): send the password
+            self.auth = "enc"
+            return self.call(method, **params)
+        if code in (40, 41, 44):
+            raise MediaServerError("Wrong username or password", "auth")
+        if code == 50:
+            raise MediaServerError("This user isn't allowed to do that on the server", "denied")
+        if code == 70:
+            raise MediaServerError("Not found on the server (was it deleted?)", "not_found")
+        raise MediaServerError(f"The server said: {redact(err.get('message') or 'error ' + str(code))}", "other")
+
+    # ---- interface
+    def ping(self):
+        b = self.call("ping")
+        name = str(b.get("type") or "Subsonic server")
+        name = {"navidrome": "Navidrome", "gonic": "Gonic", "airsonic": "Airsonic",
+                "ampache": "Ampache", "funkwhale": "Funkwhale", "lms": "LMS"}.get(name.lower(), name)
+        return ServerInfo(name=name, version=str(b.get("serverVersion") or b.get("version") or ""))
+
+    def libraries(self):
+        mf = (self.call("getMusicFolders").get("musicFolders") or {}).get("musicFolder") or []
+        return [Library(id=str(f.get("id")), name=str(f.get("name") or f.get("id")))
+                for f in mf if isinstance(f, dict) and f.get("id") is not None]
+
+    def playlists(self):
+        pls = (self.call("getPlaylists").get("playlists") or {}).get("playlist") or []
+        return [Item(ref=f"playlist:{p['id']}", name=str(p.get("name") or p["id"]),
+                     count=p.get("songCount"), kind="playlist")
+                for p in pls if isinstance(p, dict) and p.get("id") is not None]
+
+    def genres(self):
+        try:
+            gs = (self.call("getGenres").get("genres") or {}).get("genre") or []
+        except MediaServerError as e:
+            if e.kind in ("unreachable", "tls", "auth"):
+                raise
+            return []                                  # optional on some servers
+        out = []
+        for g in gs:
+            if not isinstance(g, dict):
+                continue
+            name = str(g.get("value") or g.get("name") or "").strip()
+            if name and (g.get("songCount") or 0) > 0:
+                out.append((g.get("songCount") or 0, name))
+        out.sort(key=lambda x: (-x[0], x[1].lower()))
+        return [Item(ref=f"random:genre:{n}", name=f"Random mix: {n}", count=c, kind="genre")
+                for c, n in out[:GENRES_MAX]]
+
+    def items(self):
+        return ([Item(ref="random", name="Random mix", kind="random"),
+                 Item(ref="starred", name="Starred songs", kind="starred")]
+                + self.playlists() + self.genres())
+
+    @staticmethod
+    def _song(e):
+        if not isinstance(e, dict) or e.get("id") is None or e.get("isDir") or e.get("isVideo"):
+            return None
+        try:
+            dur = int(e.get("duration") or 0)
+        except (TypeError, ValueError):
+            dur = 0
+        return Song(id=str(e["id"]), title=str(e.get("title") or ""), artist=str(e.get("artist") or ""),
+                    album=str(e.get("album") or ""), duration=dur, cover_id=str(e.get("coverArt") or ""))
+
+    def songs(self, ref, library="", limit=None, exclude=()):
+        if not valid_ref(ref):
+            raise MediaServerError(f"Unknown item '{ref}'", "not_found")
+        lib = library or None
+        if ref.startswith("playlist:"):
+            raw = (self.call("getPlaylist", id=ref.split(":", 1)[1]).get("playlist") or {}).get("entry") or []
+        elif ref == "starred":
+            raw = (self.call("getStarred2", musicFolderId=lib).get("starred2") or {}).get("song") or []
+        else:
+            genre = ref.split(":", 2)[2] if ref.startswith("random:genre:") else None
+            size = max(1, min(500, int(limit or BATCH)))
+            raw = (self.call("getRandomSongs", size=size, genre=genre, musicFolderId=lib)
+                   .get("randomSongs") or {}).get("song") or []
+        songs = [s for s in (self._song(e) for e in raw) if s]
+        if exclude:
+            ex = set(exclude)
+            kept = [s for s in songs if s.id not in ex]
+            songs = kept or songs                      # a small library: repeats beat silence
+        return songs[:limit] if limit and not is_random(ref) else songs
+
+    def stream_url(self, song, quality="original"):
+        return self.url("stream", id=song.id, **QUALITY.get(quality, {}))
+
+    def cover(self, song):
+        if not song or not song.cover_id:
+            return None
+        return self.url("getCoverArt", id=song.cover_id, size=600), f"ms:{self.host}:{song.cover_id}"
+
+    def report(self, song, finished):
+        self.call("scrobble", id=song.id, submission="true" if finished else "false")
+
+
+ADAPTERS = {"subsonic": SubsonicAdapter}
+TYPE_LABELS = {k: a.label for k, a in ADAPTERS.items()}
+
+
+def make_adapter(cfg, session=None):
+    """Adapter for a Media Server source config dict (type, url, username, password, auth)."""
+    cls = ADAPTERS.get(cfg.get("type") or "subsonic")
+    if cls is None:
+        raise MediaServerError(f"Unknown server type '{cfg.get('type')}'", "other")
+    return cls(cfg.get("url", ""), cfg.get("username", ""), cfg.get("password", ""),
+               auth=cfg.get("auth", "token"), session=session)
+STREAMER_EOF_MEDIASERVER_PY
 cat > /opt/streamer/updates.py <<'STREAMER_EOF_UPDATES_PY'
 #!/usr/bin/env python3
 """Canopy Audio updates: version numbers and GitHub releases.
 
 Pure logic shared by the web page (System -> Updates) and the root helper /usr/local/sbin/canopy-update.
-Versions are MAJOR.MINOR.PATCH, and test builds are MAJOR.MINOR.PATCH-test.N, which sort before the
-finished release. A release is only usable when it carries both install-canopy.sh and its .sha256.
+Versions are MAJOR.MINOR.PATCH, and beta releases are MAJOR.MINOR.PATCH-beta.N, which sort before the
+finished release. Older pre-releases were called test builds (-test.N); they still parse and sort the same way. A release is only usable when it carries both install-canopy.sh and its .sha256.
 """
 import re
 from dataclasses import dataclass
 
-VERSION_RE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-test\.([0-9]+))?")
+VERSION_RE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(?:beta|test)\.([0-9]+))?")
 API = "https://api.github.com"
 INSTALLER = "install-canopy.sh"
 CHECKSUM = INSTALLER + ".sha256"
 NOTES_MAX = 4000
-FINAL = 10 ** 9          # a finished release sorts after every -test.N of the same number
+FINAL = 10 ** 9          # a finished release sorts after every -beta.N (or old -test.N) of the same number
+BETA_CHANNELS = ("beta", "test")   # "test" is what boxes saved before beta releases had that name
 
 
 class UpdateCheckError(Exception):
@@ -4211,8 +4998,8 @@ def parse_version(s):
     m = VERSION_RE.fullmatch(s) if isinstance(s, str) else None
     if not m:
         raise ValueError(f"not a Canopy version: {s!r}")
-    major, minor, patch, test = m.groups()
-    return int(major), int(minor), int(patch), int(test) if test is not None else FINAL
+    major, minor, patch, pre = m.groups()
+    return int(major), int(minor), int(patch), int(pre) if pre is not None else FINAL
 
 
 def _key(s):
@@ -4259,7 +5046,7 @@ def releases_from_api(items):
 
 
 def pick_update(releases, installed, channel):
-    ok = [r for r in releases if (channel == "test" or not r.prerelease) and is_newer(r.version, installed)]
+    ok = [r for r in releases if (channel in BETA_CHANNELS or not r.prerelease) and is_newer(r.version, installed)]
     return max(ok, key=lambda r: parse_version(r.version)) if ok else None
 
 
@@ -4916,7 +5703,7 @@ ENGINE = "http://127.0.0.1:" + os.environ.get("STREAMER_API_PORT", "8701")
 UI_FILE = os.path.join(DATA, "ui.json")
 YT_COOKIES = os.path.join(DATA, "yt-cookies.txt")
 LABELS = {"spotify": "Spotify", "pandora": "Pandora", "radio": "Internet Radio", "ytmusic": "YouTube Music",
-          "local": "Local Library"}
+          "mediaserver": "Media Server", "local": "Local Library"}
 
 
 UI_LOCK = threading.RLock()
@@ -5268,7 +6055,7 @@ def csrf_token():
 
 app.jinja_env.globals["csrf_token"] = csrf_token
 app.jinja_env.globals["LABELS"] = LABELS
-app.jinja_env.globals["SRC_KEYS"] = ["spotify", "pandora", "radio", "ytmusic", "local"]
+app.jinja_env.globals["SRC_KEYS"] = ["spotify", "pandora", "radio", "ytmusic", "mediaserver", "local"]
 
 
 @app.before_request
@@ -5512,6 +6299,53 @@ def pandora_import():
         return redirect(src_url("pandora"))
     existing = {p["ref"] for p in read_config().get("pandora", [])}
     return render_template("pandora_import.html", items=r["stations"], existing=existing)
+
+
+@app.route("/accounts/mediaserver", methods=["POST"])
+@admin_required
+def mediaserver_account():
+    f = request.form
+    r = eng("mediaserver_set_account", timeout=40, type=f.get("type", "subsonic"), url=f.get("url", ""),
+            username=f.get("username", ""), password=f.get("password", ""))
+    flash_result(r, r.get("msg"))
+    if r.get("ok") and not read_config().get("mediaserver"):
+        return redirect(url_for("mediaserver_import"))  # first time: go straight to picking what to play
+    return redirect(src_url("mediaserver"))
+
+
+@app.route("/accounts/mediaserver/forget", methods=["POST"])
+@admin_required
+def mediaserver_forget():
+    flash_result(eng("mediaserver_forget"), "Media server login removed from this box")
+    return redirect(src_url("mediaserver"))
+
+
+@app.route("/accounts/mediaserver/options", methods=["POST"])
+@admin_required
+def mediaserver_options():
+    f = request.form
+    flash_result(eng("mediaserver_set_options", library=f.get("library", ""), quality=f.get("quality", "original"),
+                     report_plays=f.get("report_plays") == "on"), "Saved")
+    return redirect(src_url("mediaserver"))
+
+
+@app.route("/playlists/mediaserver-import", methods=["GET", "POST"])
+@admin_required
+def mediaserver_import():
+    if request.method == "POST":
+        added = 0
+        for item in request.form.getlist("pick"):
+            name, _, ref = item.partition("\t")
+            if eng("add_playlist", source="mediaserver", name=name, ref=ref).get("ok"):
+                added += 1
+        flash(f"Added {added} item(s)", "ok")
+        return redirect(src_url("mediaserver"))
+    r = eng("mediaserver_items", timeout=40)
+    if not r.get("ok"):
+        flash_result(r)
+        return redirect(src_url("mediaserver"))
+    existing = {p["ref"] for p in read_config().get("mediaserver", [])}
+    return render_template("mediaserver_import.html", items=r["items"], existing=existing)
 
 
 @app.route("/accounts/yt/cookies", methods=["POST"])
@@ -6033,7 +6867,7 @@ def upd(action, *args, timeout=120):
 
 def update_channel():
     s = (eng_status() or {}).get("settings") or {}
-    return "test" if s.get("update_channel") == "test" else "stable"
+    return "beta" if s.get("update_channel") in updates.BETA_CHANNELS else "stable"
 
 
 def check_updates(force):
@@ -6093,7 +6927,7 @@ def update_check():
 @admin_required
 def update_set_channel():
     body = request.get_json(force=True, silent=True) or {}
-    ch = "test" if body.get("test") is True else "stable"
+    ch = "beta" if body.get("beta") is True or body.get("test") is True else "stable"
     r = eng("save_settings", settings={"update_channel": ch})
     with _UPD_LOCK:
         _UPD.update(checked=None, result=None, until=0.0)
@@ -6533,6 +7367,7 @@ document.documentElement.style.setProperty('--on-accent',canopyOn(getComputedSty
   <symbol id="i-cast" viewBox="0 0 24 24"><path d="M5 17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-1" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 14l5 6H7z" fill="currentColor"/></symbol>
   <symbol id="i-bt" viewBox="0 0 24 24"><path d="M7 7l10 10-5 4V3l5 4L7 17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-radio" viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M7 8l9-5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="15.5" cy="14" r="2.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M6.5 12.5h3M6.5 15.5h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><rect x="3" y="13" width="18" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M7 7.5h.01M7 16.5h.01" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></symbol>
   <symbol id="i-library" viewBox="0 0 24 24"><path d="M5 4v16M9.5 4v16M14 5l4.5 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
   <symbol id="i-note" viewBox="0 0 24 24"><path d="M9 18V5l11-2v13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6" cy="18" r="3" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="17" cy="16" r="3" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
   <symbol id="i-ads" viewBox="0 0 24 24"><path d="M3 10v4a1 1 0 0 0 1 1h3l8 4V5L7 9H4a1 1 0 0 0-1 1zM19 9a4 4 0 0 1 0 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
@@ -6694,7 +7529,7 @@ cat > /opt/streamer/templates/dashboard.html <<'STREAMER_EOF_DASHBOARD_HTML'
 <script>
 let ST=null;
 const BOX={{ brand.name|tojson }};
-const ICONS={radio:'i-radio',local:'i-library',spotify:'i-note',pandora:'i-note',ytmusic:'i-note'};
+const ICONS={radio:'i-radio',local:'i-library',spotify:'i-note',pandora:'i-note',ytmusic:'i-note',mediaserver:'i-server'};
 function splitTitle(np,playlist){
   if(!np)return{title:'',artist:''};
   let s=String(np);
@@ -6702,8 +7537,8 @@ function splitTitle(np,playlist){
   const m=s.match(/^(.+?)\s+[–—-]\s+(.+)$/);
   return m?{title:m[2],artist:m[1]}:{title:s,artist:''};
 }
-let ART=null, RADIO=false;
-function leftBtn(){ if(RADIO) cmd('prev'); else if(confirm('Stop the music?')) cmd('stop'); }
+let ART=null, PREV=false;
+function leftBtn(){ if(PREV) cmd('prev'); else if(confirm('Stop the music?')) cmd('stop'); }
 function lum(r,g,b){return [r,g,b].map(v=>{v/=255;return v<=.03928?v/12.92:Math.pow((v+.055)/1.055,2.4)}).reduce((a,v,i)=>a+v*[.2126,.7152,.0722][i],0)}
 function setArt(h,name,icon){
   document.getElementById('tile-name').textContent=name;
@@ -6778,11 +7613,12 @@ function render(st){
   document.getElementById('reason').textContent=st.current&&!live?('On '+st.current_label+' for '+fmt(st.since)+(st.last_reason?'. '+st.last_reason:'')):(live?'':st.last_reason||'');
   setArt(live?st.cast.art:st.art, live?(st.cast.device||'Phone'):((src&&src.playlist)||st.current_label||BOX), live?'i-cast':(ICONS[st.current]||'i-note'));
   const radio=st.current==='radio'&&!live;
-  RADIO=radio;
+  PREV=!!st.can_prev&&!live;                        // sources that can go back: Previous replaces Stop
   document.querySelector('.np-ctl').classList.toggle('radio',radio);
   const L=document.getElementById('ctl-left'),R=document.getElementById('ctl-right');
-  L.setAttribute('aria-label',radio?'Previous station':'Stop');L.title=radio?'Previous station':'Stop';
-  document.getElementById('ctl-left-icon').setAttribute('href',radio?'#i-prev':'#i-stop');
+  const lname=radio?'Previous station':PREV?'Previous':'Stop';
+  L.setAttribute('aria-label',lname);L.title=lname;
+  document.getElementById('ctl-left-icon').setAttribute('href',PREV?'#i-prev':'#i-stop');
   document.getElementById('ctl-left-cap').textContent=radio?'Previous station':'';
   R.setAttribute('aria-label',radio?'Next station':'Next');R.title=radio?'Next station':'Next';
   document.getElementById('ctl-right-cap').textContent=radio?'Next station':'';
@@ -6905,8 +7741,9 @@ cat > /opt/streamer/templates/sources.html <<'STREAMER_EOF_SOURCES_HTML'
   'pandora': ('Pandora station link or ID', 'https://www.pandora.com/station/play/1234567890'),
   'radio':   ('Stream URL (.mp3 / .aac / .pls / .m3u)', 'http://listen.181fm.com/181-…_128k.mp3'),
   'ytmusic': ('YouTube Music playlist URL', 'https://music.youtube.com/playlist?list=…'),
+  'mediaserver': ('', ''),
   'local':   ('Folder or .m3u path on this machine', '/srv/music/offline')} %}
-{% set listname = {'spotify':'Playlists','pandora':'Stations','radio':'Stations','ytmusic':'Playlists','local':'Folders & playlists'} %}
+{% set listname = {'spotify':'Playlists','pandora':'Stations','radio':'Stations','ytmusic':'Playlists','mediaserver':'Playlists & mixes','local':'Folders & playlists'} %}
 
 {% set ap = st.airplay if st and st.airplay else {} %}
 {% set bt = st.bluetooth if st and st.bluetooth else {} %}
@@ -7113,6 +7950,46 @@ setInterval(tickCast,1000);
   </div>
   {% endif %}
 
+  {% if key == 'mediaserver' and st and st.mediaserver %}{% set ms = st.mediaserver %}
+  <div class="card">
+    <h2>Server {{ pill(ms.configured, 'connected to ' ~ ((ms.server_name ~ ' ' ~ ms.server_version)|trim or 'server'), 'not set up') }}{% if ms.configured %} <span class="pill">{{ 'on this network' if ms.lan else 'over the internet' }}</span>{% endif %}</h2>
+    {% if is_admin %}
+    <p class="small mut">Plays music from your own music server: Navidrome, or any server with the Subsonic API (Gonic, Airsonic, Nextcloud Music, Ampache and others).
+      The login is kept only on this box, in a file only the streamer service can read. Tip: create a separate user on your server for this box, without admin rights.</p>
+    <form method="post" action="/accounts/mediaserver" class="row" style="align-items:flex-end">
+      {{ csrf() }}
+      <div style="flex:1;min-width:150px"><label for="ms-type">Server type</label><select id="ms-type" name="type">
+        {% for t, n in ms.types.items() %}<option value="{{ t }}" {{ 'selected' if ms.type == t }}>{{ n }}</option>{% endfor %}</select></div>
+      <div style="flex:3;min-width:240px"><label for="ms-url">Server address</label><input id="ms-url" type="text" name="url" required autocomplete="off" spellcheck="false"
+        value="{{ ms.url }}" placeholder="http://192.168.1.10:4533 or https://music.example.com"></div>
+      <div style="flex:2;min-width:150px"><label for="ms-user">Username</label><input id="ms-user" type="text" name="username" required autocomplete="off" spellcheck="false" value="{{ ms.username }}"></div>
+      <div style="flex:2;min-width:150px"><label for="ms-pw">Password</label><input id="ms-pw" type="password" name="password" autocomplete="new-password" {{ '' if ms.has_password else 'required' }}
+        placeholder="{{ '•••••••• saved — leave blank to keep' if ms.has_password else '' }}"></div>
+      <button class="primary" onclick="this.textContent='Testing…'">Test &amp; save</button>
+    </form>
+    {% if ms.configured %}
+    <form method="post" action="/accounts/mediaserver/options" class="row" style="align-items:flex-end;margin-top:12px">
+      {{ csrf() }}
+      <div style="flex:2;min-width:160px"><label for="ms-lib">Library</label><select id="ms-lib" name="library">
+        <option value="">All libraries</option>
+        {% for l in ms.libraries %}<option value="{{ l.id }}" {{ 'selected' if ms.library == (l.id|string) }}>{{ l.name }}</option>{% endfor %}</select></div>
+      <div style="flex:2;min-width:160px"><label for="ms-q">Stream quality</label><select id="ms-q" name="quality">
+        {% for q, n in [('original','Original (as stored)'),('320','320 kbps MP3'),('192','192 kbps MP3'),('128','128 kbps MP3')] %}<option value="{{ q }}" {{ 'selected' if ms.quality == q }}>{{ n }}</option>{% endfor %}</select></div>
+      <label class="small row" style="margin:0 0 10px;color:var(--fg)"><input type="checkbox" name="report_plays" {{ 'checked' if ms.report_plays }}> Report plays to the server</label>
+      <button>Save</button>
+    </form>
+    <p class="small mut">The library applies to random mixes and starred songs; playlists play as they are on the server. Original quality suits a server on this network; pick a lower one if the server is reached over a slow internet upload.</p>
+    <div class="row" style="margin-top:10px">
+      <form method="post" action="/accounts/mediaserver/forget" onsubmit="return confirm('Remove the media server login and its playlists from this box?')">{{ csrf() }}<button class="danger">Remove media server login</button></form>
+    </div>
+    {% if ms.password_sent and not ms.lan and ms.url.startswith('http://') %}<p class="small warn">This server doesn't accept login tokens, so the box sends the password itself. Use an https:// address for a server reached over the internet.</p>{% endif %}
+    {% endif %}
+    {% if ms.error %}<p class="small err">Last problem: {{ ms.error }}</p>{% endif %}
+    <p class="small mut">A server on this network keeps playing when the internet goes down. One reached over the internet fades to offline music like the streaming services.</p>
+    {% else %}<p class="small mut">An admin sets up the media server login.</p>{% endif %}
+  </div>
+  {% endif %}
+
   {% if key == 'ytmusic' and st %}
   <div class="card">
     <h2>Account {{ pill(st.ytmusic.cookies, 'cookies loaded', 'no cookies — public playlists only, may show ads') }}</h2>
@@ -7160,6 +8037,7 @@ setInterval(tickCast,1000);
         {% if is_admin and key == 'spotify' and st and st.spotify.paired %}<a class="btn" href="/playlists/spotify-import">Import from my Spotify…</a>{% endif %}
         {% if is_admin and key == 'pandora' and st and st.pandora.email %}<a class="btn" href="/playlists/pandora-import" onclick="this.textContent='Loading stations…'">Import my Pandora stations…</a>{% endif %}
         {% if is_admin and key == 'radio' %}<a class="btn" href="/playlists/radio-test" onclick="this.textContent='Testing every station…'">Test all stations</a>{% endif %}
+        {% if is_admin and key == 'mediaserver' and st and st.mediaserver and st.mediaserver.configured %}<a class="btn" href="/playlists/mediaserver-import" onclick="this.textContent='Loading from the server…'">Add from server…</a>{% endif %}
       </div>
     </div>
     <table style="margin-top:8px">
@@ -7176,11 +8054,11 @@ setInterval(tickCast,1000);
           </td>
         </tr>
       {% else %}
-        <tr><td colspan="3" class="mut">None yet.{% if key == 'pandora' and is_admin and not (st and st.pandora.email) %} Save the Pandora login above, then import your stations.{% endif %}{% if key == 'spotify' and is_admin and not (st and st.spotify.paired) %} Link the account above, then import playlists or paste a link below.{% endif %}</td></tr>
+        <tr><td colspan="3" class="mut">None yet.{% if key == 'pandora' and is_admin and not (st and st.pandora.email) %} Save the Pandora login above, then import your stations.{% endif %}{% if key == 'spotify' and is_admin and not (st and st.spotify.paired) %} Link the account above, then import playlists or paste a link below.{% endif %}{% if key == 'mediaserver' and is_admin %} {{ 'Use "Add from server" to pick playlists or a random mix.' if st and st.mediaserver and st.mediaserver.configured else 'Log in to the server above, then pick playlists or a random mix.' }}{% endif %}</td></tr>
       {% endfor %}
       </tbody>
     </table>
-    {% if is_admin %}<form method="post" action="/playlists/add" class="row" style="margin-top:12px;align-items:flex-end">
+    {% if is_admin and key != 'mediaserver' %}<form method="post" action="/playlists/add" class="row" style="margin-top:12px;align-items:flex-end">
       {{ csrf() }}<input type="hidden" name="source" value="{{ key }}">
       <div style="flex:1;min-width:160px"><label>Name</label><input type="text" name="name" required placeholder="Lobby – daytime"></div>
       <div style="flex:2;min-width:240px"><label>{{ hints[key][0] }}</label><input type="text" name="ref" required placeholder="{{ hints[key][1] }}"></div>
@@ -7188,6 +8066,7 @@ setInterval(tickCast,1000);
     </form>{% endif %}
     {% if key == 'ytmusic' %}<p class="small mut">Private playlists need the cookies above. Playlists are re-read every time the source starts.</p>{% endif %}
     {% if key == 'pandora' %}<p class="small mut">Pandora picks the songs, so there's no shuffle setting; <b>Skip</b> goes to the next song.</p>{% endif %}
+    {% if key == 'mediaserver' %}<p class="small mut">A <b>random mix</b> keeps drawing new songs from the server, so it doesn't repeat. Playlists and starred songs are re-read every time the source starts. On Now Playing, <b>Previous</b> goes back a song (or to the start of the song after 3 seconds) and <b>Next</b> skips.</p>{% endif %}
     {% if key == 'radio' %}<p class="small mut">Free internet radio — no account, nothing to expire. If the selected station is down, the box tries the next ones in this list. On Now Playing, <b>Skip</b> changes station.</p>{% endif %}
     {% if key == 'local' %}<p class="small mut">Normally just the library folder <code>/srv/music/offline</code>. Admins can add another folder or an .m3u file on this machine.</p>{% endif %}
   </div>
@@ -7803,7 +8682,7 @@ cat > /opt/streamer/templates/updates.html <<'STREAMER_EOF_UPDATES_HTML'
     <div class="flash err" role="status">{{ r.error }}</div>
   {% elif r and r.available %}
     <h2>{{ r.available.version }} is available</h2>
-    <p class="small mut">{% if r.available.published %}Published {{ r.available.published }}{% endif %}{% if r.available.prerelease %} · <span class="pill warn">test build</span>{% endif %}</p>
+    <p class="small mut">{% if r.available.published %}Published {{ r.available.published }}{% endif %}{% if r.available.prerelease %} · <span class="pill warn">beta</span>{% endif %}</p>
     {% if r.available.notes %}<div class="upd-notes">{{ r.available.notes }}</div>{% endif %}
     <p class="small mut">Settings, logins, accounts, theme and songs are kept. Music stops for a moment while it restarts.</p>
     <div class="row" style="margin-top:12px"><button class="primary" id="upd-go" data-v="{{ r.available.version }}">Update to {{ r.available.version }}</button></div>
@@ -7816,9 +8695,9 @@ cat > /opt/streamer/templates/updates.html <<'STREAMER_EOF_UPDATES_HTML'
 </section>
 
 <section class="sect" id="upd-chan">
-  <h2>Test builds</h2>
-  <label><input type="checkbox" id="upd-test" {{ 'checked' if channel == 'test' }}> Include test builds</label>
-  <p class="small mut">Test builds are early versions for trying out new features. Leave this off on boxes people rely on.</p>
+  <h2>Beta releases</h2>
+  <label><input type="checkbox" id="upd-beta" {{ 'checked' if channel == 'beta' }}> Include beta releases</label>
+  <p class="small mut">Beta releases are early versions for trying out new features. Leave this off on boxes people rely on.</p>
 </section>
 
 <section class="sect" id="upd-progress" hidden>
@@ -7842,9 +8721,9 @@ $('upd-check').onclick=async()=>{
   try{ await post('/system/update/check'); }catch(e){}
   location.reload();
 };
-$('upd-test').onchange=async e=>{
+$('upd-beta').onchange=async e=>{
   $('upd-msg').textContent='Saving…';
-  try{ const r=await (await post('/system/update/channel',{test:e.target.checked})).json();
+  try{ const r=await (await post('/system/update/channel',{beta:e.target.checked})).json();
        $('upd-msg').textContent=r.ok?'Saved. Check for updates to see what’s available.':(r.error||'That didn’t work.');
        if(!r.ok) e.target.checked=!e.target.checked;
   }catch(err){ $('upd-msg').textContent='That didn’t work.'; e.target.checked=!e.target.checked; }
@@ -8098,6 +8977,30 @@ cat > /opt/streamer/templates/pandora_import.html <<'STREAMER_EOF_PANDORA_IMPORT
 </form>
 {% endblock %}
 STREAMER_EOF_PANDORA_IMPORT_HTML
+
+cat > /opt/streamer/templates/mediaserver_import.html <<'STREAMER_EOF_MEDIASERVER_IMPORT_HTML'
+{% extends "base.html" %}{% block title %}Add from your media server{% endblock %}
+{% block body %}
+<h1>Add from your media server</h1>
+<form method="post" class="card">
+  <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+  <div class="row" style="justify-content:space-between"><span class="small mut">Tick what you want to be able to play on the box. The first one you add becomes the selected one.</span>
+    <label class="small"><input type="checkbox" onchange="document.querySelectorAll('input[name=pick]').forEach(c=>c.checked=this.checked)"> select all</label></div>
+  <table style="margin-top:8px">
+    <thead><tr><th></th><th>Name</th><th>Kind</th><th class="td-r">Songs</th></tr></thead>
+    <tbody>
+    {% for p in items %}
+      <tr><td>{% if p.ref in existing %}<span class="pill">added</span>{% else %}<input type="checkbox" name="pick" value="{{ p.name }}&#9;{{ p.ref }}" aria-label="Add {{ p.name }}">{% endif %}</td>
+          <td>{{ p.name }}</td>
+          <td class="mut small">{{ {'random':'Random songs from the whole library, never repeating','starred':'Songs you starred on the server','genre':'Random songs from one genre','playlist':'Playlist'}[p.kind] }}</td>
+          <td class="td-r small mut">{{ p.count if p.count is not none }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <div class="row" style="margin-top:12px"><button class="primary">Add selected</button><a class="btn" href="/sources#mediaserver">Cancel</a></div>
+</form>
+{% endblock %}
+STREAMER_EOF_MEDIASERVER_IMPORT_HTML
 
 cat > /opt/streamer/templates/password.html <<'STREAMER_EOF_PASSWORD_HTML'
 {% extends "base.html" %}{% block title %}My password{% endblock %}
@@ -13088,7 +13991,7 @@ FILE_VERSION = re.compile(rb'^CANOPY_VERSION="([^"\n]*)"$', re.M)
 
 E_VERSION = "that isn't a valid version"
 E_RUNNING = "an update is already running"
-E_TESTS_OFF = "test builds are off on this box"
+E_TESTS_OFF = "beta releases are off on this box"
 E_MISSING = "this release is missing its installer"
 E_CHECKSUM = "download didn't match its checksum"
 E_DISK = "not enough disk space for the update"
@@ -13175,7 +14078,7 @@ def channel(env):
         c = json.loads(Path(env.config_file).read_text()).get("update_channel")
     except (OSError, ValueError, AttributeError):
         c = None
-    return "test" if c == "test" else "stable"
+    return "beta" if c in updates.BETA_CHANNELS else "stable"
 
 
 def read_status(env):
@@ -13291,7 +14194,7 @@ def _apply_locked(version, installed, env):
     prefix = f"https://github.com/{rp}/releases/download/{rel.tag}/"
     if not (rel.installer_url.startswith(prefix) and rel.sha_url.startswith(prefix)):
         raise Fail(E_MISSING)
-    if rel.prerelease and channel(env) != "test":
+    if rel.prerelease and channel(env) != "beta":
         raise Fail(E_TESTS_OFF)
     work = Path(env.work)
     work.mkdir(parents=True, exist_ok=True)

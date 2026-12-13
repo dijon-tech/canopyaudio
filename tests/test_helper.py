@@ -87,13 +87,24 @@ def test_rejects_downgrade_and_same(H, tmp_path, capsys, v):
 
 def test_rejects_prerelease_on_stable(H, tmp_path, capsys):
     env = make_env(H, tmp_path, release=("3.4.1-test.1", True))
-    assert call(H, ["apply", "3.4.1-test.1"], env, capsys)[1]["error"] == "test builds are off on this box"
+    assert call(H, ["apply", "3.4.1-test.1"], env, capsys)[1]["error"] == "beta releases are off on this box"
     assert not env.run.calls
 
 
 def test_prerelease_allowed_on_test_channel(H, tmp_path, capsys):
     env = make_env(H, tmp_path, channel="test", release=("3.4.1-test.1", True))
     assert call(H, ["apply", "3.4.1-test.1"], env, capsys)[1]["ok"] is True
+
+
+@pytest.mark.parametrize("ch", ["beta", "test"])        # "test" = saved by boxes before beta releases
+def test_beta_allowed_on_beta_channel(H, tmp_path, capsys, ch):
+    env = make_env(H, tmp_path, channel=ch, release=("3.4.1-beta.1", True))
+    assert call(H, ["apply", "3.4.1-beta.1"], env, capsys)[1]["ok"] is True
+
+
+def test_beta_rejected_on_stable(H, tmp_path, capsys):
+    env = make_env(H, tmp_path, release=("3.4.1-beta.1", True))
+    assert call(H, ["apply", "3.4.1-beta.1"], env, capsys)[1]["error"] == "beta releases are off on this box"
 
 
 def test_checksum_mismatch_installs_nothing(H, tmp_path, capsys):
