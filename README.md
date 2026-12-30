@@ -1,10 +1,47 @@
 <p align="center">
-  <img src="canopy-audio-logo.svg" alt="Canopy Audio" width="420">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="canopy-audio-logo.svg">
+    <img src="canopy-audio-logo-light.svg" alt="Canopy Audio" width="420">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="https://github.com/dijon-tech/canopyaudio/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/dijon-tech/canopyaudio?label=release&color=EE8A3C"></a>
+  <a href="https://github.com/dijon-tech/canopyaudio/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/dijon-tech/canopyaudio/total?color=F6C04A"></a>
+  <img alt="Platforms" src="https://img.shields.io/badge/runs%20on-Debian%20%7C%20Ubuntu%20%7C%20Raspberry%20Pi%20OS-5B6169">
+  <a href="https://github.com/dijon-tech/canopyaudio/discussions"><img alt="Discussions" src="https://img.shields.io/github/discussions/dijon-tech/canopyaudio?color=5B6169"></a>
+  <a href="LICENSE"><img alt="License: source-available" src="https://img.shields.io/badge/license-source--available-5B6169"></a>
 </p>
 
 # Canopy Audio
 
 **Always-on music · any room · all the time.**
+
+A self-hosted music player that doesn't go silent. If Spotify, a radio stream or your internet drops, Canopy Audio switches to the next source you picked, down to music stored on the box. It plays Spotify, Pandora, YouTube Music, Navidrome/Subsonic, internet radio and your own files, takes AirPlay 2 and Bluetooth casts, and runs from a web page. Free to use.
+
+<p align="center">
+  <a href="https://dijontech.org/assets/screenshots/01-now-playing%5B1%5D.png"><img src="https://dijontech.org/assets/screenshots/01-now-playing%5B1%5D.png" alt="Now Playing page with album art, playback controls and the source priority list" width="100%"></a>
+</p>
+
+<details>
+<summary><b>More screenshots</b>: internet radio, offline library, casting</summary>
+
+| Internet radio | Offline library | AirPlay and Bluetooth |
+|---|---|---|
+| <a href="https://dijontech.org/assets/screenshots/02-sources-2-internet-radio%5B1%5D.png"><img src="https://dijontech.org/assets/screenshots/02-sources-2-internet-radio%5B1%5D.png" alt="Internet radio stations" width="100%"></a> | <a href="https://dijontech.org/assets/screenshots/02-sources-4-local-library%5B1%5D.png"><img src="https://dijontech.org/assets/screenshots/02-sources-4-local-library%5B1%5D.png" alt="Offline music library" width="100%"></a> | <a href="https://dijontech.org/assets/screenshots/02-sources-1-casting%5B1%5D.png"><img src="https://dijontech.org/assets/screenshots/02-sources-1-casting%5B1%5D.png" alt="AirPlay and Bluetooth casting settings" width="100%"></a> |
+
+</details>
+
+Screenshots are from version 3.4.0. [Website and product tour](https://dijontech.org/canopyaudio/)
+
+**Quick install** on Debian, Ubuntu or Raspberry Pi OS (64-bit):
+
+```
+curl -fsSLO https://github.com/dijon-tech/canopyaudio/releases/latest/download/install-canopy.sh
+sudo bash install-canopy.sh
+```
+
+Then open `http://music.local/` from any phone or computer on the same network. Full steps are under [Install](#install).
 
 Canopy Audio turns a spare PC, mini PC or Raspberry Pi into an always-on music box for the speakers in a room, an office, a shop or a whole building. You control it from a web page on any phone or computer on the same network.
 
@@ -68,6 +105,10 @@ Good choices include an old office PC or laptop, or a used mini PC (Dell OptiPle
 | Media Server | Your own Navidrome, or any Subsonic API server (Gonic, Airsonic, Nextcloud Music, Ampache…), and a login on it |
 
 ## Install
+
+**From the internet** (no USB stick): run the two Quick install lines above on the music box, then continue at step 3. You can upload songs for the offline library later on **Sources → Local Library**.
+
+**From a USB stick:**
 
 1. Download the newest `canopy-audio-X.Y.Z-usb.zip` from [Releases](https://github.com/dijon-tech/canopyaudio/releases) and unzip it to a USB stick. Put a few songs in **Music Offline** (see below).
 2. On the music box, open a terminal or SSH in, go to the folder and run:
@@ -229,6 +270,18 @@ curl -s -d '{"action":"next"}'                   http://127.0.0.1:8701/cmd   # s
 curl -s -d '{"action":"volume_step","delta":5}'  http://127.0.0.1:8701/cmd   # volume +5 (-5 for down)
 ```
 
+## Feedback and help
+
+Canopy Audio is built from what people running it actually need.
+
+- **Questions or setup help:** [Discussions → Q&A](https://github.com/dijon-tech/canopyaudio/discussions/categories/q-a)
+- **Show where you run it** (hardware, OS, what kind of space): [Discussions](https://github.com/dijon-tech/canopyaudio/discussions)
+- **Ideas for what's next:** [feature request](https://github.com/dijon-tech/canopyaudio/issues/new?template=feature_request.yml). Add a 👍 to requests you want; that's how they're ranked.
+- **Something broken:** [bug report](https://github.com/dijon-tech/canopyaudio/issues/new?template=bug_report.yml)
+- **Security problems:** report privately, see [SECURITY.md](SECURITY.md).
+
+If Canopy Audio is useful to you, a ⭐ helps other people find it. See [CONTRIBUTING.md](CONTRIBUTING.md) for more.
+
 ## For maintainers: publishing a release
 
 The whole product is one file, `install-canopy.sh`. Its version lives in one line near the top:
@@ -251,6 +304,8 @@ To publish:
    - It publishes the release with `install-canopy.sh`, its `.sha256` and a USB zip.
    - A `-beta.N` tag is marked **pre-release**, so only boxes with **Include beta releases** see it.
    - A finished release needs a `LICENSE` file in the repo.
+
+**Download and visitor history:** the `stats` workflow runs daily and saves release downloads, stars and (with a `TRAFFIC_TOKEN` secret) page views, clones and referrers to the [`stats` branch](https://github.com/dijon-tech/canopyaudio/tree/stats). Its README has the summary.
 
 To run the checks locally: `pip install flask requests waitress pillow mutagen pytest`, then `pytest`, `bash -n install-canopy.sh` and `shellcheck -S error install-canopy.sh`.
 
