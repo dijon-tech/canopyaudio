@@ -11,7 +11,7 @@ body:
     attributes:
       label: Canopy Audio version
       description: Shown at the bottom of every page and on System → Updates.
-      placeholder: e.g. 3.4.1
+      placeholder: e.g. 26.12.1301
     validations:
       required: true
   - type: dropdown

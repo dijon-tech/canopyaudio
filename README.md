@@ -17,7 +17,22 @@
 
 **Always-on music · any room · all the time.**
 
-Self-hosted background music for homes, offices, shops and whole buildings: Spotify, Pandora, YouTube Music, internet radio and your own files, with automatic failover and AirPlay 2 / Bluetooth casting, controlled from a web page.
+A self-hosted music player that doesn't go silent. If Spotify, a radio stream or your internet drops, Canopy Audio switches to the next source you picked, down to music stored on the box. It plays Spotify, Pandora, YouTube Music, Navidrome/Subsonic, internet radio and your own files, takes AirPlay 2 and Bluetooth casts, and runs from a web page. Free to use.
+
+<p align="center">
+  <a href="https://dijontech.org/assets/screenshots/01-now-playing%5B1%5D.png"><img src="https://dijontech.org/assets/screenshots/01-now-playing%5B1%5D.png" alt="Now Playing page with album art, playback controls and the source priority list" width="100%"></a>
+</p>
+
+<details>
+<summary><b>More screenshots</b>: internet radio, offline library, casting</summary>
+
+| Internet radio | Offline library | AirPlay and Bluetooth |
+|---|---|---|
+| <a href="https://dijontech.org/assets/screenshots/02-sources-2-internet-radio%5B1%5D.png"><img src="https://dijontech.org/assets/screenshots/02-sources-2-internet-radio%5B1%5D.png" alt="Internet radio stations" width="100%"></a> | <a href="https://dijontech.org/assets/screenshots/02-sources-4-local-library%5B1%5D.png"><img src="https://dijontech.org/assets/screenshots/02-sources-4-local-library%5B1%5D.png" alt="Offline music library" width="100%"></a> | <a href="https://dijontech.org/assets/screenshots/02-sources-1-casting%5B1%5D.png"><img src="https://dijontech.org/assets/screenshots/02-sources-1-casting%5B1%5D.png" alt="AirPlay and Bluetooth casting settings" width="100%"></a> |
+
+</details>
+
+Screenshots are from version 3.4.0. [Website and product tour](https://dijontech.org/canopyaudio/)
 
 **Quick install** on Debian, Ubuntu or Raspberry Pi OS (64-bit):
 
