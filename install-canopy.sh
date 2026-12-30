@@ -25,7 +25,7 @@ APP_DIR=/opt/streamer
 DATA_DIR=/var/lib/streamer
 MUSIC_DIR=/srv/music
 SVC_USER=streamer
-CANOPY_VERSION="3.4.1"
+CANOPY_VERSION="26.12.1301"
 CANOPY_REPO="${CANOPY_REPO:-dijon-tech/canopyaudio}"
 
 log()  { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
@@ -385,6 +385,8 @@ import threading
 import time
 import urllib.parse
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
 from copy import deepcopy
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -394,6 +396,7 @@ import requests
 from airplay import AirPlay
 from bt import BluetoothManager
 from art import ArtCache, itunes_lookup, local_art, parse_radio_title
+import mediaserver
 
 def _read_version(path=os.environ.get("CANOPY_VERSION_FILE", "/opt/streamer/VERSION")):
     try:
@@ -413,13 +416,15 @@ GOLIB_PORT = int(os.environ.get("STREAMER_GOLIB_PORT", "3678"))
 SPOTIFY_PROBE_URL = os.environ.get("STREAMER_SPOTIFY_PROBE", "https://apresolve.spotify.com/?type=accesspoint")
 YT_COOKIES = os.path.join(DATA, "yt-cookies.txt")
 OFFLINE_DIR = os.environ.get("STREAMER_OFFLINE_DIR", "/srv/music/offline")   # synced from the USB "Music Offline" folder
+ADS_DIR = os.environ.get("STREAMER_ADS_DIR", "/srv/music/ads")                # store ads, uploaded from the web UI
 API_HOST = "127.0.0.1"
 API_PORT = int(os.environ.get("STREAMER_API_PORT", "8701"))
 VENV_BIN = os.path.dirname(os.path.abspath(sys.executable))
 AUDIO_EXT = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".wma", ".alac", ".aiff"}
+ADS_EXT = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav"}          # same set the web UI accepts for uploads
 
 SOURCE_LABELS = {"spotify": "Spotify", "pandora": "Pandora", "radio": "Internet Radio",
-                 "ytmusic": "YouTube Music", "local": "Local Library"}
+                 "ytmusic": "YouTube Music", "mediaserver": "Media Server", "local": "Local Library"}
 
 # Pandora partner keys (the public Android-client keys pianobar/pydora also use). If Pandora ever
 # rotates them, the engine fetches the current ones from the pandora-apidoc page automatically.
@@ -452,7 +457,7 @@ DEFAULT_CONFIG = {
     "device_name": "Canopy Audio",
     "boot_behavior": "always",          # always | resume | stopped
     "playing": True,
-    "priority": ["spotify", "pandora", "radio", "ytmusic", "local"],
+    "priority": ["spotify", "pandora", "radio", "ytmusic", "mediaserver", "local"],
     "silence_timeout": 20,               # seconds of silence before failover
     "silence_threshold": 150,            # RMS (s16) below this counts as silence
     "startup_grace": 45,                 # seconds a source gets to start making sound
@@ -463,8 +468,29 @@ DEFAULT_CONFIG = {
     "cast_enabled": False,               # AirPlay / Bluetooth casting (admin switch)
     "cast_grace_seconds": 10,            # wait this long after a cast ends before resuming
     "radio_art_lookup": True,            # look up album art for radio songs (iTunes Search API)
-    "update_channel": "stable",          # stable | test (System -> Updates: "Include test builds")
+    "update_channel": "stable",          # stable | beta (System -> Updates: "Include beta releases"; old boxes saved "test")
     "update_daily_check": True,          # look for an update once a day (never installs on its own)
+    "outage_enabled": True,              # fade to offline music when the internet drops
+    "outage_check_seconds": 5,           # how often NetWatch probes the internet
+    "outage_fail_count": 2,              # consecutive failed rounds before "offline" (config file only)
+    "outage_stable_seconds": 60,         # internet must be back this long before returning
+    "outage_fade_seconds": 5,            # crossfade length into offline music
+    "outage_buffer_margin": 10,          # start the fade with this much buffered audio left
+    "outage_fadein_seconds": 8,          # fade in after silence
+    "outage_return_fade_seconds": 3,     # fade length when returning to the stream
+    "outage_return_max_wait": 360,       # give up waiting for a song end after this (config file only)
+    "outage_targets": ["apresolve.spotify.com:443", "1.1.1.1:443", "8.8.8.8:53"],  # config file only
+    "ads_enabled": False,                # play store ads between the music (admin switch)
+    "ads_interval_minutes": 15,          # an ad break comes due this often (1-240)
+    "ads_order": "in_order",             # in_order | shuffle
+    "ads_timing": "song_end",            # song_end | interval
+    "ads_fade_down_seconds": 2,          # config file only
+    "ads_fade_up_seconds": 3,            # config file only
+    "ads_gap_seconds": 0.5,              # silence either side of the ad (config file only)
+    "ads_max_wait_seconds": 180,         # play the ad anyway after waiting this long for a song end (config file only)
+    "ads_loudness_lufs": -16,            # ad loudness target (config file only)
+    "ads_items": {},                     # file name -> {enabled, pos, trim_db, plays, last_played, fails}
+    "mediaserver_internet": "auto",      # auto | yes | no: is the media server reached over the internet? (config file only)
     "sources": {
         "spotify": {"enabled": True, "shuffle": True, "active": 0, "playlists": [],
                     "auth_mode": "device_auth"},
@@ -472,6 +498,10 @@ DEFAULT_CONFIG = {
                     "email": "", "password": "", "quality": "high"},
         "radio": {"enabled": True, "shuffle": False, "active": 0, "playlists": DEFAULT_STATIONS},
         "ytmusic": {"enabled": True, "shuffle": True, "active": 0, "playlists": []},
+        "mediaserver": {"enabled": True, "shuffle": True, "active": 0, "playlists": [],
+                        "type": "subsonic", "url": "", "username": "", "password": "", "auth": "token",
+                        "server_name": "", "server_version": "", "libraries": [], "library": "",
+                        "quality": "original", "report_plays": True},
         "local": {"enabled": True, "shuffle": True, "active": 0,
                   "playlists": [{"name": "Music Offline", "ref": OFFLINE_DIR}]},
     },
@@ -658,6 +688,9 @@ def mpv_ipc(path, command, timeout=2.0):
         s.close()
 
 
+MPV_AUDIO_ARGS = ["--ao=pulse"]                  # audio output shared by every mpv instance (music sources and ads)
+
+
 def spawn(args, logname, env=None):
     os.makedirs(LOGDIR, exist_ok=True)
     logf = open(os.path.join(LOGDIR, logname + ".log"), "wb")
@@ -694,6 +727,7 @@ def which(name, *extra):
 # --------------------------------------------------------------------------- sources
 class Source:
     key = ""
+    needs_internet = True
 
     def __init__(self, engine):
         self.engine = engine
@@ -702,6 +736,14 @@ class Source:
     @property
     def label(self):
         return SOURCE_LABELS[self.key]
+
+    def song_remaining(self):
+        """Seconds left in the current song, or None when unknown (live streams, errors)."""
+        return None
+
+    def track_marker(self):
+        """Opaque token that changes when the track changes, or None when unknown."""
+        return None
 
     @property
     def cfg(self):
@@ -730,8 +772,16 @@ class Source:
     def precheck(self):
         return self.eligible()
 
-    def start(self):
+    def start(self, volume=100, paused=False):
         raise NotImplementedError
+
+    def set_volume(self, pct):
+        """Source-level volume (0-100), for fades. Sources that can't do it ignore the call."""
+        pass
+
+    def buffer_seconds(self):
+        """Seconds of audio already buffered ahead, or None when unknown."""
+        return None
 
     def stop(self):
         kill(self.proc)
@@ -783,6 +833,25 @@ class MpvSource(Source):
     def sock(self):
         return os.path.join(RUN, f"mpv-{self.key}.sock")
 
+    def set_volume(self, pct):
+        try:
+            mpv_ipc(self.sock(), ["set_property", "volume", pct])
+        except OSError:
+            pass
+
+    def song_remaining(self):
+        return self.mpv_prop("time-remaining")
+
+    def track_marker(self):
+        return f"{self.mpv_prop('playlist-pos')}|{self.mpv_prop('media-title')}"
+
+    def buffer_seconds(self):
+        cache = self.mpv_prop("demuxer-cache-duration")
+        if cache is None:
+            return None
+        rem = self.mpv_prop("time-remaining")
+        return cache if rem is None else min(cache, rem)
+
     def configured(self):
         if not self.mpv():
             return False, "mpv not installed"
@@ -799,7 +868,7 @@ class MpvSource(Source):
             random.shuffle(items)
         return items
 
-    def start(self):
+    def start(self, volume=100, paused=False):
         pl = self.active_playlist()
         items = self.build_playlist(pl["ref"])
         if not items:
@@ -816,9 +885,9 @@ class MpvSource(Source):
         except FileNotFoundError:
             pass
         args = [self.mpv(), "--no-video", "--no-terminal", "--idle=no",
-                "--loop-playlist=inf", "--ao=pulse", "--volume=100",
+                "--loop-playlist=inf", *MPV_AUDIO_ARGS, f"--volume={volume}",
                 "--msg-level=all=warn", "--input-ipc-server=" + self.sock(),
-                "--playlist=" + m3u] + self.extra_args()
+                "--playlist=" + m3u] + (["--pause"] if paused else []) + self.extra_args()
         self.proc = spawn(args, self.key)
         time.sleep(1.5)
         if not self.alive():
@@ -917,11 +986,360 @@ class YTMusicSource(MpvSource):
             return False, str(e)
 
 
+class MediaServerSource(MpvSource):
+    """Media Server: the user's own music server (Navidrome and other Subsonic API servers) through an
+    adapter from mediaserver.py. mpv plays one stream URL per song. Random mixes are topped up from the
+    server as they play, so they never loop the same batch; playlists and starred songs loop like other
+    sources. A server on the local network keeps playing through an internet outage."""
+    key = "mediaserver"
+    TOPUP_AT = 10                    # fetch more random songs when this few are left
+    MAX_ENTRIES = 400                # mpv playlist cap: the oldest played songs are dropped
+    RECENT = 500                     # don't repeat these many recent songs in a random mix
+    PREV_RESTART = 3                 # Previous restarts the song after this many seconds
+    LAN_TTL = 600                    # re-check whether the server is on the LAN this often
+    REPORT_AFTER = 240               # report a play after 50% or this many seconds
+
+    def __init__(self, engine):
+        super().__init__(engine)
+        self.lock = threading.RLock()
+        self.by_url = {}             # stream URL -> mediaserver.Song
+        self.ref = None
+        self.recent = deque(maxlen=self.RECENT)
+        self.topping = False
+        self.err = ""
+        self._adapter = None
+        self._adapter_for = None
+        self._lan = (None, 0.0, None)              # (url, checked at, True/False/None)
+        self._lan_busy = False
+        self.cur_url = None
+        self.reported_done = False
+        self.reportq = queue.Queue(maxsize=50)
+        self._report_err_at = 0.0
+        self._reporter = None
+
+    # ---- account
+    def adapter(self):
+        c = self.cfg
+        ident = (c.get("type"), c.get("url"), c.get("username"), c.get("password"), c.get("auth"))
+        with self.lock:
+            if self._adapter is None or self._adapter_for != ident:
+                self._adapter = mediaserver.make_adapter(c)
+                self._adapter_for = ident
+            return self._adapter
+
+    def keep_auth(self, ad):
+        """The adapter switched to password auth (error 41): remember it so the next start skips the retry."""
+        if ad.auth != self.cfg.get("auth", "token"):
+            with self.engine.config.lock:
+                self.cfg["auth"] = ad.auth
+                self.engine.config.save()
+            self._adapter_for = (self.cfg.get("type"), self.cfg.get("url"), self.cfg.get("username"),
+                                 self.cfg.get("password"), self.cfg.get("auth"))
+
+    def has_login(self):
+        c = self.cfg
+        return bool(c.get("url") and c.get("username") and c.get("password"))
+
+    def configured(self):
+        ok, msg = super().configured()
+        if not ok:
+            return ok, msg
+        if not self.has_login():
+            return False, "log in to your media server (Sources → Media Server)"
+        return True, ""
+
+    # ---- internet or LAN
+    @property
+    def needs_internet(self):
+        mode = self.engine.config.data.get("mediaserver_internet", "auto")
+        if mode == "yes":
+            return True
+        if mode == "no":
+            return False
+        url = self.cfg.get("url", "")
+        if not url:
+            return True
+        cached_url, at, val = self._lan
+        if cached_url != url or time.time() - at > self.LAN_TTL:
+            self.refresh_lan(url)
+            cached_url, at, val = self._lan
+        return val is not True if cached_url == url else True
+
+    def refresh_lan(self, url, block=False):
+        """Work out (in the background: DNS can hang during an outage) whether the server is on the LAN.
+        Until the first answer the server counts as an internet one, unless its address alone says LAN."""
+        try:
+            host = urllib.parse.urlsplit(url).hostname or ""
+        except ValueError:
+            host = ""
+        quick = mediaserver.host_is_lan(host, resolve=False)
+        if quick is not None or not host:
+            self._lan = (url, time.time(), quick)
+            return
+        if self._lan[0] != url:
+            self._lan = (url, time.time(), None)
+        if self._lan_busy:
+            return
+
+        def work():
+            try:
+                val = mediaserver.host_is_lan(host)
+                if val is None and self._lan[0] == url:
+                    val = self._lan[2]               # DNS failed: keep the last answer
+                self._lan = (url, time.time(), val)
+            finally:
+                self._lan_busy = False
+        self._lan_busy = True
+        if block:
+            work()
+        else:
+            threading.Thread(target=work, daemon=True).start()
+
+    # ---- playlist
+    def is_random(self):
+        return mediaserver.is_random(self.ref)
+
+    def arrange(self, items):
+        if self.is_random():
+            return items                             # already random
+        return super().arrange(items)
+
+    def extra_args(self):
+        args = ["--prefetch-playlist=yes"]
+        if self.is_random():
+            args.append("--loop-playlist=no")        # the top-up keeps a random mix going
+        return args
+
+    def fetch(self, ref, limit=None, exclude=()):
+        ad = self.adapter()
+        try:
+            songs = ad.songs(ref, self.cfg.get("library", ""), limit=limit, exclude=exclude)
+        finally:
+            self.keep_auth(ad)
+        q = self.cfg.get("quality", "original")
+        out = []
+        with self.lock:
+            for s in songs:
+                u = ad.stream_url(s, q)
+                self.by_url[u] = s
+                out.append(u)
+        return out
+
+    def build_playlist(self, ref):
+        self.ref = ref
+        with self.lock:
+            self.by_url.clear()
+        self.cur_url = None
+        try:
+            urls = self.fetch(ref, exclude=tuple(self.recent) if self.is_random() else ())
+        except mediaserver.MediaServerError as e:
+            self.err = e.message
+            raise RuntimeError(e.message)
+        self.err = ""
+        return urls
+
+    def start(self, volume=100, paused=False):
+        self.ensure_reporter()
+        super().start(volume=volume, paused=paused)
+
+    def stop(self):
+        super().stop()
+        self.cur_url = None
+
+    def song(self):
+        path = self.mpv_prop("path")
+        with self.lock:
+            return self.by_url.get(path) if path else None
+
+    def topup(self):
+        """Append another batch to a random mix (background thread)."""
+        try:
+            urls = self.fetch(self.ref, exclude=tuple(self.recent))
+            for u in urls:
+                mpv_ipc(self.sock(), ["loadfile", u, "append"])
+        except (mediaserver.MediaServerError, OSError) as e:
+            msg = getattr(e, "message", None) or str(e)
+            if msg != self.err:
+                event("warning", f"{self.label}: couldn't add more songs ({mediaserver.redact(msg)})")
+            self.err = msg
+        finally:
+            self.topping = False
+
+    def start_topup(self, block=False):
+        if self.topping or not self.is_random():
+            return
+        self.topping = True
+        if block:
+            self.topup()
+        else:
+            threading.Thread(target=self.topup, daemon=True).start()
+
+    def trim(self, pos, count):
+        """Keep mpv's playlist under MAX_ENTRIES by dropping the oldest songs that already played."""
+        drop = min(count - self.MAX_ENTRIES, pos)
+        for _ in range(max(0, drop)):
+            try:
+                r = mpv_ipc(self.sock(), ["playlist-remove", 0])
+            except OSError:
+                return
+            if not r or r.get("error") != "success":
+                return
+        if drop > 0:
+            with self.lock:                          # forget URLs mpv no longer has
+                keep = set()
+                n = self.mpv_prop("playlist-count") or 0
+                for i in range(int(n)):
+                    u = self.mpv_prop(f"playlist/{i}/filename")
+                    if u:
+                        keep.add(u)
+                if keep:
+                    self.by_url = {u: s for u, s in self.by_url.items() if u in keep}
+
+    def tick(self):
+        if not self.alive():
+            return
+        path = self.mpv_prop("path")
+        if path and path != self.cur_url:
+            self.cur_url = path
+            self.reported_done = False
+            s = self.by_url.get(path)
+            if s:
+                self.recent.append(s.id)
+                self.report(s, False)
+        if path and not self.reported_done:
+            s = self.by_url.get(path)
+            tp = self.mpv_prop("time-pos")
+            if s and isinstance(tp, (int, float)) and not isinstance(tp, bool):
+                need = min(max(s.duration * 0.5, 1), self.REPORT_AFTER) if s.duration else self.REPORT_AFTER
+                if tp >= need:
+                    self.reported_done = True
+                    self.report(s, True)
+        if self.is_random():
+            pos, count = self.mpv_prop("playlist-pos"), self.mpv_prop("playlist-count")
+            if isinstance(pos, int) and isinstance(count, int) and pos >= 0:
+                if count - pos - 1 <= self.TOPUP_AT:
+                    self.start_topup()
+                elif count > self.MAX_ENTRIES:
+                    self.trim(pos, count)
+
+    # ---- now playing
+    def now_playing(self):
+        s = self.song()
+        if s:
+            return f"{s.artist} – {s.title}" if s.artist and s.title else (s.title or s.artist or None)
+        return super().now_playing()
+
+    def art(self):
+        s = self.song()
+        if not s:
+            return None
+        try:
+            c = self.adapter().cover(s)
+        except mediaserver.MediaServerError:
+            return None
+        return {"url": c[0], "key": c[1], "square": True} if c else None
+
+    # ---- controls
+    def next(self):
+        if self.is_random():
+            pos, count = self.mpv_prop("playlist-pos"), self.mpv_prop("playlist-count")
+            if isinstance(pos, int) and isinstance(count, int) and pos >= count - 1:
+                self.start_topup(block=True)         # never skip into silence
+        return super().next()
+
+    def prev(self):
+        """Like any music app: past the first 3 s, back to the start of the song; otherwise the song before
+        (a looping playlist wraps to its last song; a random mix stops at the first song it played)."""
+        if not self.alive():
+            raise RuntimeError("the player isn't running")
+        tp = self.mpv_prop("time-pos")
+        pos, count = self.mpv_prop("playlist-pos"), self.mpv_prop("playlist-count")
+        restart = isinstance(tp, (int, float)) and not isinstance(tp, bool) and tp > self.PREV_RESTART
+        if not restart and isinstance(pos, int) and isinstance(count, int) and count > 0:
+            if pos > 0:
+                target = pos - 1
+            elif not self.is_random() and count > 1:
+                target = count - 1
+            else:
+                target = None
+            if target is not None:
+                try:
+                    r = mpv_ipc(self.sock(), ["playlist-play-index", target])
+                except OSError as e:
+                    raise RuntimeError(f"player not responding ({e})")
+                if r and r.get("error") == "success":
+                    return "previous song"
+        try:
+            r = mpv_ipc(self.sock(), ["seek", 0, "absolute"])
+        except OSError as e:
+            raise RuntimeError(f"player not responding ({e})")
+        if not r or r.get("error") != "success":
+            raise RuntimeError("player refused to go back")
+        self.cur_url = None                          # the restarted song counts as a new play
+        return "back to the start of the song"
+
+    # ---- play reporting
+    def ensure_reporter(self):
+        if self._reporter is None or not self._reporter.is_alive():
+            self._reporter = threading.Thread(target=self._report_loop, daemon=True)
+            self._reporter.start()
+
+    def report(self, song, finished):
+        if not self.cfg.get("report_plays", True):
+            return
+        self.ensure_reporter()
+        try:
+            self.reportq.put_nowait((self.adapter(), song, finished))
+        except (queue.Full, mediaserver.MediaServerError):
+            pass
+
+    def _report_loop(self):
+        while True:
+            ad, song, finished = self.reportq.get()
+            try:
+                ad.report(song, finished)
+            except Exception as e:
+                if time.time() - self._report_err_at > 600:
+                    self._report_err_at = time.time()
+                    log.info(f"{self.label}: play report failed: {mediaserver.redact(e)}")
+
+    # ---- health
+    def precheck(self):
+        ok, msg = self.eligible()
+        if not ok:
+            return ok, msg
+        pl = self.active_playlist()
+        ad = self.adapter()
+        try:
+            info = ad.ping()
+            n = len(ad.songs(pl["ref"], self.cfg.get("library", ""), limit=1 if mediaserver.is_random(pl["ref"]) else None))
+        except mediaserver.MediaServerError as e:
+            self.err = e.message
+            return False, e.message
+        finally:
+            self.keep_auth(ad)
+        if not n:
+            return False, f"'{pl['name']}' has no songs"
+        self.err = ""
+        what = "songs available" if mediaserver.is_random(pl["ref"]) else f"{n} song{'s' if n != 1 else ''}"
+        return True, f"{info.name} answered · '{pl['name']}': {what}"
+
+    def log_tail(self):
+        return mediaserver.redact(super().log_tail())
+
+
 class LocalSource(MpvSource):
     """Offline fallback. Always shuffled: several independent shuffles back to back, so it doesn't
     replay the same order every loop and never plays the same track twice in a row."""
     key = "local"
     ALWAYS_SHUFFLE = True
+    needs_internet = False
+
+    def track_pos(self):
+        return self.mpv_prop("playlist-pos")
+
+    def playable(self):
+        return self.precheck()[0]
 
     def art(self):
         path = self.mpv_prop("path")
@@ -1022,6 +1440,12 @@ class RadioSource(MpvSource):
         super().__init__(engine)
         self.station = None
 
+    def song_remaining(self):
+        return None
+
+    def track_marker(self):
+        return self.mpv_prop("media-title") or None
+
     def art(self):
         logo = (self.station or {}).get("favicon") or None
         song = parse_radio_title(self.mpv_prop("media-title") or "")
@@ -1054,7 +1478,7 @@ class RadioSource(MpvSource):
         a = a if 0 <= a < len(pls) else 0
         return pls[a:] + pls[:a]
 
-    def start(self):
+    def start(self, volume=100, paused=False):
         tried = []
         for st in self.candidates()[:5]:
             ok, why = self.probe(st["ref"])
@@ -1062,7 +1486,7 @@ class RadioSource(MpvSource):
                 tried.append(f"{st['name']}: {why}")
                 event("warning", f"Internet Radio: '{st['name']}' unreachable ({why}), trying next station")
                 continue
-            self._launch(st)
+            self._launch(st, volume=volume, paused=paused)
             return
         raise RuntimeError("no station reachable — " + "; ".join(tried))
 
@@ -1075,7 +1499,7 @@ class RadioSource(MpvSource):
                 self.cfg["active"] = pls.index(st)
                 self.engine.config.save()
 
-    def _launch(self, st):
+    def _launch(self, st, volume=100, paused=False):
         os.makedirs(RUN, exist_ok=True)
         try:
             os.unlink(self.sock())
@@ -1085,8 +1509,8 @@ class RadioSource(MpvSource):
         with open(m3u, "w") as f:
             f.write("#EXTM3U\n" + st["ref"] + "\n")
         args = [self.mpv(), "--no-video", "--no-terminal", "--idle=no", "--loop-playlist=inf",
-                "--ao=pulse", "--volume=100", "--msg-level=all=warn", "--cache=yes", "--cache-secs=15",
-                "--input-ipc-server=" + self.sock(), "--playlist=" + m3u]
+                *MPV_AUDIO_ARGS, f"--volume={volume}", "--msg-level=all=warn", "--cache=yes", "--cache-secs=15",
+                "--input-ipc-server=" + self.sock(), "--playlist=" + m3u] + (["--pause"] if paused else [])
         self.proc = spawn(args, self.key)
         time.sleep(1.5)
         if not self.alive():
@@ -1120,8 +1544,10 @@ class RadioSource(MpvSource):
         for st in order[:5]:
             ok, why = self.probe(st["ref"])
             if ok:
+                vol = self.mpv_prop("volume")       # mid-fade or mid-break: the new station starts as loud
+                vol = 100 if isinstance(vol, bool) or not isinstance(vol, (int, float)) else int(round(vol))
                 kill(self.proc)
-                self._launch(st)
+                self._launch(st, volume=vol)
                 return f"{'next' if direction > 0 else 'previous'} station: {st['name']}"
             event("warning", f"Internet Radio: '{st['name']}' unreachable ({why})")
         raise RuntimeError(f"none of the {'next' if direction > 0 else 'previous'} 5 stations answered, so it stayed on this one")
@@ -1339,7 +1765,7 @@ class PandoraSource(MpvSource):
         u = self.arts.get(self.mpv_prop("path") or "")
         return {"url": u} if u else None
 
-    def start(self):
+    def start(self, volume=100, paused=False):
         pl = self.active_playlist()
         token = pandora_station_ref(pl["ref"])
         tracks = self.fetch_tracks(token)
@@ -1350,9 +1776,9 @@ class PandoraSource(MpvSource):
             os.unlink(self.sock())
         except FileNotFoundError:
             pass
-        args = [self.mpv(), "--no-video", "--no-terminal", "--idle=yes", "--ao=pulse", "--volume=100",
+        args = [self.mpv(), "--no-video", "--no-terminal", "--idle=yes", *MPV_AUDIO_ARGS, f"--volume={volume}",
                 "--msg-level=all=warn", "--cache=yes", "--prefetch-playlist=yes",
-                "--input-ipc-server=" + self.sock()]
+                "--input-ipc-server=" + self.sock()] + (["--pause"] if paused else [])
         self.proc = spawn(args, self.key)
         for _ in range(50):
             if os.path.exists(self.sock()) or not self.alive():
@@ -1572,7 +1998,13 @@ class SpotifySource(Source):
         raise RuntimeError("go-librespot did not become ready (login failed? check Logs page)")
 
     # ---- playback
-    def start(self):
+    def set_volume(self, pct):
+        try:
+            self.api("POST", "/player/volume", json={"volume": pct}, timeout=3)
+        except requests.RequestException:
+            pass
+
+    def start(self, volume=100, paused=False):
         self.stop_pairing()
         pl = self.active_playlist()
         uri = spotify_uri(pl["ref"])
@@ -1580,6 +2012,13 @@ class SpotifySource(Source):
         self.wait_ready(self.proc)
         shuffle = bool(self.cfg.get("shuffle", True))
         self.api("POST", "/player/shuffle_context", json={"shuffle_context": shuffle})
+        if volume < 100:                         # starting quiet (a fade): never play loud first
+            try:
+                rv = self.api("POST", "/player/volume", json={"volume": volume}, timeout=3)
+            except requests.RequestException as e:
+                raise RuntimeError(f"couldn't set the volume ({type(e).__name__})")
+            if rv.status_code >= 300:
+                raise RuntimeError(f"couldn't set the volume ({rv.status_code}): {http_error(rv)}")
         r = None
         for _ in range(5):                       # session can need a moment after "ready"
             r = self.api("POST", "/player/play", json={"uri": uri}, timeout=15)
@@ -1592,7 +2031,46 @@ class SpotifySource(Source):
             self.api("POST", "/player/repeat_context", json={"repeat_context": True})
         except requests.RequestException:
             pass
+        if volume >= 100:
+            self.set_volume(volume)
+        if paused:
+            try:
+                self.api("POST", "/player/pause", json={}, timeout=3)
+            except requests.RequestException:
+                pass
         event("info", f"Spotify: playing '{pl['name']}' as {self.username() or '?'}")
+
+    def _status(self):
+        """go-librespot GET /status as a dict, or None when stopped, unavailable or unreadable."""
+        if not self.alive():
+            return None
+        try:
+            r = self.api("GET", "/status", timeout=3)
+            if r.status_code != 200:
+                return None
+            st = r.json()
+        except (requests.RequestException, ValueError):
+            return None
+        if not isinstance(st, dict) or st.get("stopped"):
+            return None
+        return st
+
+    def song_remaining(self):
+        # track.duration and track.position are milliseconds in go-librespot's /status
+        tr = (self._status() or {}).get("track")
+        if not isinstance(tr, dict):
+            return None
+        try:
+            dur, pos = float(tr["duration"]), float(tr["position"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if dur <= 0:
+            return None
+        return max(0.0, (dur - pos) / 1000.0)
+
+    def track_marker(self):
+        tr = (self._status() or {}).get("track")
+        return (tr.get("uri") or None) if isinstance(tr, dict) else None
 
     def now_playing(self):
         if not self.alive():
@@ -1751,14 +2229,324 @@ class CastState:
     ended_at: float = None           # set when the cast stopped; resume after the grace period
 
 
+# --------------------------------------------------------------------------- fades
+def fade_level(v0, v1, frac):
+    """mpv volume % between v0 and v1 at frac (0..1). Equal-power in amplitude: a fade-out follows
+    cos(frac*pi/2), a fade-in sin(frac*pi/2), so a crossfade never dips below -3 dB. mpv's volume is
+    already cubic (amplitude = (pct/100)^3), so the curve works in amplitude and converts back."""
+    frac = min(1.0, max(0.0, frac))
+    if frac <= 0 or v0 == v1:
+        return v0
+    if frac >= 1:
+        return v1
+    a0, a1 = (v0 / 100) ** 3, (v1 / 100) ** 3
+    if v1 > v0:
+        g = a0 + (a1 - a0) * math.sin(frac * math.pi / 2)
+    else:
+        g = a1 + (a0 - a1) * math.cos(frac * math.pi / 2)
+    return round(100 * g ** (1 / 3))
+
+
+@dataclass
+class Fade:
+    parts: list                      # [(source key, from %, to %)]
+    start: float
+    seconds: float
+
+
+# --------------------------------------------------------------------------- outage layer
+OUTAGE_SILENCE_SECONDS = 2           # monitor silence while riding the buffer -> fade now
+
+
+@dataclass
+class OutageState:
+    phase: str = "none"              # none | riding | fading | on_local | waiting | returning | fade_back
+    since: float = 0.0               # when the current outage was first acted on
+    stream: str | None = None        # the internet source being ridden / faded out
+    to_local: bool = False           # the fade ends on local (else: silence, then waiting)
+    ret_key: str | None = None       # return path (Task 5)
+    ret_ready_at: float | None = None
+    ret_pos: int | None = None
+    ret_wait_paused: float = 0.0     # time paused (or cast over) while returning: not part of the max wait
+    no_buffer: bool = False          # treat the stream as having nothing buffered
+
+
+# --------------------------------------------------------------------------- ads layer
+AD_SONG_END_SECONDS = 1.5            # "end of song": this little left (or a track change) starts the break
+AD_QUIET_SECONDS = 5                 # silence-failover stays off this long after a break's fade-up
+AD_MAX_TICK_COUNT = 2                # interval timer: at most this much music counted per tick
+AD_OVERRUN_SECONDS = 10              # watchdog: an ad still playing this long after its duration has failed
+AD_MAX_SECONDS = 600                 # watchdog when mpv never reports the duration
+
+
+@dataclass
+class AdState:
+    phase: str = "idle"              # idle | fading_down | gap_in | playing_ad | gap_out | fading_up | restore
+    music_seconds: float = 0.0       # music played to the speakers since the last break
+    last_tick: float | None = None
+    due_since: float | None = None   # first tick the break was due (end-of-song cap counts from here)
+    marker: str | None = None        # source's track_marker() when the break became due
+    due_src: str | None = None       # the source that marker belongs to (a switch re-arms)
+    src: str | None = None           # the music source the break faded down
+    src_paused: bool = False         # the break paused it (else it kept running at volume 0, like radio)
+    src_started: float = 0.0         # engine.started_at for src: a restart (at volume 100) ends the break
+    ad: str | None = None            # file name of the ad being played
+    t: float = 0.0                   # when the current phase began
+    quiet_until: float = 0.0         # silence-failover off until then
+    last_ad: str | None = None       # the last ad that played through (in-order picks the next one)
+    level: int = 0                   # restore: the volume an aborted break left the source at
+    ad_limit: float | None = None    # playing_ad: the ad's duration + AD_OVERRUN_SECONDS, once mpv knows it
+    src_dead: bool = False           # playing_ad: the music source died; failover runs after the ad
+
+
+BREAK_PHASES = {"fading_down", "gap_in", "playing_ad", "gap_out", "fading_up"}
+
+
+# --------------------------------------------------------------------------- ads library
+def ads_files(ads_dir=ADS_DIR):
+    """Audio file names in the (flat) ads folder, sorted case-insensitively; [] if it is missing."""
+    try:
+        names = os.listdir(ads_dir)
+    except OSError:
+        return []
+    ok = [n for n in names if os.path.splitext(n)[1].lower() in ADS_EXT and os.path.isfile(os.path.join(ads_dir, n))]
+    return sorted(ok, key=lambda n: (n.lower(), n))
+
+
+def _int_or(v, default, lo=None, hi=None):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v in (float("inf"), float("-inf")):
+        return default
+    v = int(v)
+    if lo is not None:
+        v = max(lo, v)
+    if hi is not None:
+        v = min(hi, v)
+    return v
+
+
+def reconcile_ads(items, files):
+    """A new ads_items dict matching the files on disk: stale entries dropped, new files added enabled at the
+    end, positions renumbered 0..n-1 in their existing order, values clamped/coerced to valid types."""
+    items = items if isinstance(items, dict) else {}
+    keep = [n for n in files if n in items]
+    keep.sort(key=lambda n: _int_or(items[n].get("pos") if isinstance(items[n], dict) else None, len(files)))
+    out = {}
+    for i, n in enumerate(keep + sorted(n for n in files if n not in items)):
+        it = items.get(n)
+        it = it if isinstance(it, dict) else {}
+        lp = it.get("last_played")
+        out[n] = {"enabled": it["enabled"] if isinstance(it.get("enabled"), bool) else True,
+                  "pos": i,
+                  "trim_db": _int_or(it.get("trim_db"), 0, -6, 6),
+                  "plays": _int_or(it.get("plays"), 0, 0),
+                  "last_played": float(lp) if isinstance(lp, (int, float)) and not isinstance(lp, bool) else None,
+                  "fails": _int_or(it.get("fails"), 0, 0)}
+    return out
+
+
+class AdPicker:
+    """Chooses the next ad: in library order, or shuffled so every ad plays once per round."""
+
+    def __init__(self, rng=None):
+        self.rng = rng or random.Random()
+        self.bag = []
+        self.round_played = set()
+
+    def _shuffled(self, names):
+        names = sorted(names)
+        self.rng.shuffle(names)
+        return names
+
+    def next(self, items, order, last):
+        enabled = {n for n, it in items.items() if it["enabled"]}
+        if not enabled:
+            return None
+        if order == "shuffle":
+            return self._next_shuffle(enabled, last)
+        names = sorted(enabled, key=lambda n: items[n]["pos"])
+        after = items[last]["pos"] if last in items else None
+        if after is not None:
+            for n in names:
+                if items[n]["pos"] > after:
+                    return n
+        return names[0]
+
+    def _next_shuffle(self, enabled, last):
+        self.bag = [n for n in self.bag if n in enabled]
+        self.bag += self._shuffled(n for n in enabled if n not in self.bag and n not in self.round_played)
+        if not self.bag:                                  # round over: refill
+            self.round_played = set()
+            self.bag = self._shuffled(enabled)
+            if len(self.bag) > 1 and self.bag[0] == last:
+                j = self.rng.randrange(1, len(self.bag))
+                self.bag[0], self.bag[j] = self.bag[j], self.bag[0]
+        pick = self.bag.pop(0)
+        self.round_played.add(pick)
+        return pick
+
+
 # --------------------------------------------------------------------------- engine
+class NetWatch:
+    """Internet reachability: a round succeeds if any target accepts a TCP connection."""
+
+    CONNECT_TIMEOUT = 3.0
+    WAIT_BOUND = CONNECT_TIMEOUT + 1   # hard cap on one round (covers slow DNS)
+
+    def __init__(self, cfg_fn, connect=None, clock=time.time, extra_targets_fn=None):
+        self.cfg_fn = cfg_fn
+        self.connect = connect or self._tcp_connect
+        self.extra_targets_fn = extra_targets_fn or (lambda: [])   # [(host, port)]: the streams' own hosts
+        self.clock = clock
+        self.online = True
+        self.up_since = None
+        self.last_check = 0.0
+        self._fails = 0
+        self._checked = False
+
+    @staticmethod
+    def _tcp_connect(host, port, timeout):
+        try:
+            socket.create_connection((host, port), timeout).close()
+            return True
+        except OSError:
+            return False
+
+    def _targets(self):
+        out = []
+        for t in self.cfg_fn().get("outage_targets") or []:
+            host, _, port = str(t).rpartition(":")
+            try:
+                out.append((host, int(port)))
+            except ValueError:
+                continue
+        try:
+            out += [(str(h), int(p)) for h, p in self.extra_targets_fn()]
+        except Exception as e:
+            log.warning("netwatch: stream hosts: %s", e)
+        return list(dict.fromkeys(out))
+
+    def check_once(self):
+        targets = self._targets()
+        ok = False
+        if targets:
+            # create_connection's timeout does not cover DNS resolution, so bound the whole
+            # round here; a target still running when the bound expires counts as failed.
+            ex = ThreadPoolExecutor(max_workers=len(targets))
+            try:
+                futs = [ex.submit(self.connect, h, p, self.CONNECT_TIMEOUT) for h, p in targets]
+                done, _ = futures_wait(futs, timeout=self.WAIT_BOUND)
+                for f in done:
+                    try:
+                        ok = bool(f.result()) or ok
+                    except Exception:
+                        pass
+            finally:
+                ex.shutdown(wait=False)
+        now = self.clock()
+        self.last_check = now
+        if ok:
+            self._fails = 0
+            self.online = True
+            if self.up_since is None:
+                self.up_since = now
+        else:
+            self._fails += 1
+            self.up_since = None
+            if not self._checked or self._fails >= int(self.cfg_fn().get("outage_fail_count", 2)):
+                self.online = False
+        self._checked = True
+        return ok
+
+    def _loop(self):
+        while True:
+            time.sleep(max(1, float(self.cfg_fn().get("outage_check_seconds", 5))))
+            try:
+                self.check_once()
+            except Exception as e:
+                log.warning("netwatch: %s", e)
+
+    def start(self):
+        self.check_once()
+        threading.Thread(target=self._loop, daemon=True, name="netwatch").start()
+
+    def state(self):
+        return {"online": self.online, "up_since": self.up_since, "last_check": self.last_check}
+
+
+def ads_lufs(v):
+    """ads_loudness_lufs from the config file: a number clamped to -40..-5, else -16."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+        return -16
+    return min(-5, max(-40, v))
+
+
+class AdPlayer:
+    """Plays one ad file in its own mpv process, loudness-normalised, so the music source is left alone."""
+
+    def __init__(self, cfg_fn, ads_dir=ADS_DIR):
+        self.cfg_fn = cfg_fn
+        self.ads_dir = ads_dir
+        self.proc = None
+
+    def sock(self):
+        return os.path.join(RUN, "ads.sock")
+
+    def play(self, name, trim_db):
+        self.stop()
+        self.proc = None
+        path = os.path.join(self.ads_dir, name)
+        if os.path.basename(name) != name or not os.path.isfile(path):
+            raise RuntimeError(f"ad file missing: {name}")
+        mpv = which("mpv")
+        if not mpv:
+            raise RuntimeError("mpv not found")
+        lufs = ads_lufs(self.cfg_fn().get("ads_loudness_lufs"))
+        af = f"--af=lavfi=[loudnorm=I={lufs}:TP=-1.5:LRA=11,volume={trim_db}dB]"
+        try:
+            os.unlink(self.sock())
+        except OSError:
+            pass
+        args = [mpv, "--no-video", "--no-terminal", "--idle=no", "--keep-open=no", *MPV_AUDIO_ARGS,
+                "--volume=100", "--msg-level=all=warn", "--input-ipc-server=" + self.sock(), af, path]
+        try:
+            self.proc = spawn(args, "ads")
+        except OSError as e:
+            raise RuntimeError(f"could not start mpv: {e}")
+
+    def stop(self):
+        if self.proc is not None:
+            kill(self.proc)
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def duration(self):
+        """The ad's length in seconds from mpv, or None (not playing, not known yet, no IPC)."""
+        if not self.alive():
+            return None
+        try:
+            d = (mpv_ipc(self.sock(), ["get_property", "duration"]) or {}).get("data")
+        except OSError:
+            return None
+        return d if isinstance(d, (int, float)) and not isinstance(d, bool) and d > 0 else None
+
+    def result(self):
+        """None while running; "done" on a clean exit; "failed" otherwise (including never started)."""
+        if self.proc is None:
+            return "failed"
+        rc = self.proc.poll()
+        if rc is None:
+            return None
+        return "done" if rc == 0 else "failed"
+
+
 class Engine:
     def __init__(self):
         os.makedirs(DATA, exist_ok=True)
         os.makedirs(RUN, exist_ok=True)
         self.config = Config(CONFIG_PATH)
         self.sources = {s.key: s for s in (SpotifySource(self), PandoraSource(self), RadioSource(self),
-                                                YTMusicSource(self), LocalSource(self))}
+                                                YTMusicSource(self), MediaServerSource(self), LocalSource(self))}
         self.current = None
         self.starting = False
         self.started_at = 0.0
@@ -1775,6 +2563,7 @@ class Engine:
         self.playing = True if b == "always" else (False if b == "stopped" else self.config.data["playing"])
         self.ytdlp_updating = False
         self.paused = False
+        self.fade = None
         self.paused_at = 0.0
         self.audio_error = ""
         self.vol_lock = threading.Lock()
@@ -1784,6 +2573,13 @@ class Engine:
         self._art_for = None                        # (source key, now-playing text) the art belongs to
         self.cast = CastState()
         self.cast_resume = None                     # {"key", "paused", "playing", "mode"}
+        self.net = NetWatch(lambda: self.config.data,   # started in run(): first check is synchronous
+                            extra_targets_fn=self.outage_extra_targets)
+        self.outage = OutageState()
+        self.ads = AdState()
+        self.ad_player = AdPlayer(lambda: self.config.data)
+        self.ad_picker = AdPicker()
+        self.ads_reconcile()
         self.airplay = AirPlay(self, data_dir=DATA, run_dir=RUN)
         self.bt = BluetoothManager(self)            # started in run(): needs the system D-Bus
         probe = self.cast_probe()
@@ -1807,7 +2603,7 @@ class Engine:
         self.np = None
         self.paused = False
 
-    def switch_to(self, key, reason):
+    def switch_to(self, key, reason, volume=100, paused=False):
         self.stop_current()
         src = self.sources[key]
         self.last_reason = reason
@@ -1816,7 +2612,7 @@ class Engine:
             self.current = key
             self.starting = True
             self.started_at = time.time()
-            src.start()
+            src.start(volume=volume, paused=paused)
             self.started_at = time.time()
             self.cooldown.pop(key, None)
             self.all_down_logged = False
@@ -1842,7 +2638,10 @@ class Engine:
 
     def pick(self):
         now = time.time()
+        offline = self.net_down()
         for k in self.order():
+            if offline and self.sources[k].needs_internet:
+                continue
             ok, _ = self.sources[k].eligible()
             if ok and self.cooldown.get(k, 0) <= now:
                 return k
@@ -1867,6 +2666,14 @@ class Engine:
             c.kind, c.device, c.since, c.track, c.art, c.ended_at = kind, device or c.device, now, track, None, None
             event("info", f"casting from {device or 'a device'} ({kind})")
             return
+        level = None
+        if self.outage.phase in ("fading", "fade_back"):    # the cast wins: drop the fade
+            level = self._outage_release(now)
+            if self.current == "local":
+                self.outage = OutageState(phase="on_local", since=now)
+        if self.ads.phase in BREAK_PHASES:          # the cast wins: stop the ad now
+            self.ads_abort(now, "cast")
+            self.ads.src_paused = False             # the cast layer owns the pause from here
         r = {"key": self.current, "paused": self.paused, "playing": self.playing, "mode": None}
         if self.current and not self.paused:
             src = self.sources[self.current]
@@ -1874,6 +2681,8 @@ class Engine:
                 src.pause()
                 self.paused, self.paused_at = True, now
                 r["mode"] = "resume"
+                if level is not None and level < 100:
+                    src.set_volume(100)             # paused first: no blip at full volume
             except RuntimeError:
                 src.stop()
                 self.current, self.np = None, None
@@ -1902,10 +2711,17 @@ class Engine:
         if not (self.playing and r.get("playing") and key):
             return False                            # was stopped: stay stopped; nothing to bring back
         src = self.sources[key]
+        if self.net_down() and src.needs_internet and not r.get("paused"):
+            if self.current == key:                 # nothing to resume offline: the outage layer takes over
+                self.stop_current()
+            log.info(f"cast ended while the internet is down; not restarting {src.label}")
+            return False
         if r.get("mode") == "resume" and self.current == key and self.paused and not r.get("paused"):
             paused_for = now - self.paused_at
             self.paused = False
             self.monitor.last_sound = time.time()
+            if self.outage.phase == "returning":
+                self.outage.ret_wait_paused += paused_for
             try:
                 src.resume(paused_for)
                 event("info", f"resuming {src.label}")
@@ -1928,6 +2744,654 @@ class Engine:
                 "since": int(now - c.since) if c.active else 0, "track": c.track, "art": c.art,
                 "grace_left": grace, "enabled": bool(self.config.data.get("cast_enabled"))}
 
+    # ---- outage layer (internet down: ride the stream's buffer, then fade to offline music)
+    def net_down(self):
+        return bool(self.config.data["outage_enabled"]) and not self.net.online
+
+    def net_restored(self, now):
+        return (self.net.online and self.net.up_since is not None
+                and now - self.net.up_since >= self.config.data["outage_stable_seconds"])
+
+    def outage_extra_targets(self):
+        """Hosts of the enabled internet sources, probed with outage_targets: a network that blocks
+        outside DNS / well-known addresses still lets the streams through."""
+        srcs, out = self.config.data["sources"], []
+        radio = srcs.get("radio", {})
+        pls = radio.get("playlists") or []
+        if radio.get("enabled", True) and pls:
+            i = radio.get("active", 0)
+            st = pls[i] if isinstance(i, int) and 0 <= i < len(pls) else pls[0]
+            try:
+                u = urllib.parse.urlsplit(str(st.get("ref", "")))
+                port = u.port or {"https": 443, "http": 80}.get(u.scheme)
+            except ValueError:
+                u, port = None, None
+            if u is not None and u.hostname and port:
+                out.append((u.hostname, port))
+        if srcs.get("pandora", {}).get("enabled", True):
+            out.append(("tuner.pandora.com", 443))
+        if srcs.get("ytmusic", {}).get("enabled", True):
+            out.append(("music.youtube.com", 443))
+        ms = self.sources.get("mediaserver")
+        msc = srcs.get("mediaserver", {})
+        if ms is not None and msc.get("enabled", True) and msc.get("url") and ms.needs_internet:
+            try:                                # a LAN server must never count as "the internet is up"
+                u = urllib.parse.urlsplit(msc["url"])
+                port = u.port or {"https": 443, "http": 80}.get(u.scheme)
+            except ValueError:
+                u, port = None, None
+            if u is not None and u.hostname and port:
+                out.append((u.hostname, port))
+        return out
+
+    def outage_busy(self):
+        """An outage is being handled (or the internet is down): don't start internet sources."""
+        return self.outage.phase != "none" or self.net_down()
+
+    def outage_tick(self, now):
+        """True while the outage layer owns playback (tick() must not touch it)."""
+        o = self.outage
+        if o.phase != "none" and not self.playing:
+            self._outage_release(now)               # stopped: tick() stops the current source
+            return False
+        if o.phase != "none" and not self.config.data["outage_enabled"]:
+            self._outage_release(now, current_volume="fade")   # admin switched it off: today's behavior
+            return False
+        if o.phase == "none":
+            if self.fade is not None:               # left over from a release: finish bringing it up
+                if self.playing:
+                    self.fade_step(now)
+                else:
+                    self.fade = None
+            if not (self.net_down() and self.playing):
+                o.no_buffer = False
+                return False
+            if self.current is None:
+                return self._outage_start_from_nothing(now)
+            src = self.sources[self.current]
+            if not src.needs_internet or self.paused:
+                return False                        # local keeps playing; paused stays paused
+            buf = src.buffer_seconds()
+            event("info", f"internet down — riding buffer ({src.label}, {int(buf or 0)} s left)")
+            self.outage = o = OutageState(phase="riding", since=now, stream=self.current,
+                                          no_buffer=o.no_buffer)
+            # fall through: a stream with nothing buffered fades on this same tick
+        if o.phase == "riding":
+            return self._outage_ride(now)
+        if o.phase == "fading":
+            if not self.fade_step(now):
+                return True
+            return self._outage_faded(now)
+        if o.phase == "waiting":
+            return self._outage_wait(now)
+        if o.phase == "fade_back":
+            return self._outage_fade_back(now)
+        if o.phase == "returning":
+            return self._outage_returning(now)
+        if self.current is None:                    # on_local, but local died / was turned off
+            o.phase = "waiting"
+            return self._outage_wait(now)
+        return self._outage_prestart(now)           # on_local: normal tick keeps local going
+
+    def _local_ok(self, now):
+        return self.cooldown.get("local", 0) <= now and self.sources["local"].playable()
+
+    def _outage_release(self, now, current_volume=None):
+        """Leave the outage layer: stop what it started (all but the current source), drop the fade.
+        current_volume: None leaves the current source as it is (it is about to be stopped or paused),
+        "fade" brings it back up to 100 with a fade. Returns the current source's fade level (None if
+        it was not fading)."""
+        o, f = self.outage, self.fade
+        keys = {o.stream, o.ret_key} | ({"local"} if o.to_local else set())
+        level = None
+        if self.ads.phase in BREAK_PHASES:
+            f = None                                # the fade is the break's: it carries on
+        if f is not None:
+            frac = 1.0 if f.seconds <= 0 else (now - f.start) / f.seconds
+            for k, v0, v1 in f.parts:
+                keys.add(k)
+                if k == self.current:
+                    level = fade_level(v0, v1, frac)
+            self.fade = None
+        for k in keys - {None, self.current}:
+            self.sources[k].stop()
+        self.outage = OutageState()
+        if level is not None and level < 100 and current_volume == "fade":
+            self.start_fade([(self.current, level, 100)], self.config.data["outage_fade_seconds"], now)
+        return level
+
+    def _outage_pause(self, now):
+        """Pause pressed mid-fade: pause wins. The incoming source ends up paused at full volume."""
+        o, f = self.outage, self.fade
+        incoming = [k for k, _, v1 in f.parts if v1 > 0]
+        k = incoming[0] if incoming else self.current   # fading to silence: keep the stream, paused
+        src = self.sources[k]
+        try:
+            src.pause()
+        except RuntimeError as e:
+            return {"ok": False, "error": str(e)}
+        self.fade = None
+        for key, _, _ in f.parts:
+            if key != k:
+                self.sources[key].stop()
+        src.set_volume(100)
+        self.current, self.np = k, None
+        self.paused, self.paused_at = True, now
+        if k == "local":
+            self.outage = OutageState(phase="on_local", since=o.since)
+        else:                                       # fade_back (or a stream fading to silence)
+            self.outage = OutageState()
+        event("info", f"{src.label} paused")
+        return {"ok": True, "msg": "paused", "state": "paused"}
+
+    def _outage_start_from_nothing(self, now):
+        """Offline and nothing playing: fade local in, or wait silently."""
+        cfg = self.config.data
+        if self._local_ok(now):
+            event("info", "fading to offline music")
+            if self.switch_to("local", "internet down", volume=0):
+                self.outage = OutageState(phase="fading", since=now, to_local=True)
+                self.start_fade([("local", 0, 100)], cfg["outage_fadein_seconds"], now)
+                return True
+        event("info", "internet down — waiting (no offline music)")
+        self.outage = OutageState(phase="waiting", since=now)
+        return True
+
+    def _outage_ride(self, now):
+        cfg = self.config.data
+        o = self.outage
+        if not self.net_down():
+            self.outage = OutageState()             # a blip: the stream never stopped
+            return False
+        if self.current != o.stream:
+            self.outage = OutageState()             # changed under us (e.g. a cast ended): re-evaluate now
+            return self.outage_tick(now)
+        if self.paused:
+            return False
+        if self.ads.phase in BREAK_PHASES or (self.ads.phase == "restore" and self.ads.src == o.stream):
+            return False                            # the break owns the volume until its fade-up ends
+
+        src = self.sources[o.stream]
+        buf = src.buffer_seconds()
+        silent_for = now - max(self.monitor.last_sound, o.since)
+        if not (buf is None or buf <= cfg["outage_buffer_margin"] or o.no_buffer or not src.alive()
+                or (self.monitor.available and silent_for > OUTAGE_SILENCE_SECONDS)):
+            return False
+        parts = [(o.stream, 100, 0)]
+        local = self.sources["local"]
+        if self._local_ok(now):
+            try:
+                local.start(volume=0)               # under the stream; current stays the stream
+                parts.append(("local", 0, 100))
+                o.to_local = True
+                event("info", "fading to offline music")
+            except Exception as e:
+                local.stop()
+                log.warning(f"offline music failed to start: {e}")
+        o.phase = "fading"
+        self.start_fade(parts, cfg["outage_fade_seconds"], now)
+        return True
+
+    def _outage_faded(self, now):
+        o = self.outage
+        if o.stream:
+            self.sources[o.stream].stop()
+        self.np = None
+        self.paused = False
+        if o.to_local:
+            self.current = "local"
+            self.started_at = now
+            self.monitor.last_sound = now
+            self.last_reason = "internet down — playing offline music"
+            o.phase = "on_local"
+        else:
+            self.current = None
+            o.phase = "waiting"
+            event("info", "internet down — waiting (no offline music)")
+        return True
+
+    # ---- outage layer: coming back (internet stable again)
+    def _outage_wait(self, now):
+        """Nothing playing: once the internet is stable, fade the best source in from silence.
+        Until then, fade offline music in if it is (again) available."""
+        if not self.net_restored(now):
+            if self._local_ok(now):
+                return self._outage_start_from_nothing(now)
+            return True
+        k = self.pick()
+        if k is None:
+            return True
+        if self.switch_to(k, "internet back", volume=0):
+            self.start_fade([(k, 0, 100)], self.config.data["outage_fadein_seconds"], now)
+        self.outage.phase = "fade_back"
+        return True
+
+    def _outage_prestart(self, now):
+        """On local: once the internet is stable, start the best source muted and paused."""
+        if not self.net_restored(now) or self.current != "local":
+            return False
+        k = self.pick()
+        if k is None:
+            return False
+        order = self.order()
+        if k == "local":
+            ahead = order[:order.index("local")] if "local" in order else []
+            if not any(self.cooldown.get(a, 0) > now for a in ahead):
+                self.outage = OutageState()         # local is the best source: nothing to return to
+            return False                            # else: the streams are cooling down; retry then
+        src = self.sources[k]
+        pos = self.sources["local"].track_pos()     # before the start: a song change during it counts
+        try:
+            src.start(volume=0, paused=True)
+        except Exception as e:
+            src.stop()
+            event("error", f"{src.label} failed: start failed: {e}")
+            self.cooldown[k] = now + self.config.data["cooldown_seconds"]
+            return False                            # next tick pre-starts the next source
+        o = self.outage
+        o.phase, o.ret_key, o.ret_ready_at, o.ret_wait_paused = "returning", k, now, 0.0
+        o.ret_pos = pos
+        event("info", f"internet back, stable {int(now - self.net.up_since)} s — "
+                      f"returning to {src.label} at end of song")
+        return False
+
+    def _outage_returning(self, now):
+        """Local plays on while the pre-started source waits for the end of the song."""
+        cfg = self.config.data
+        o = self.outage
+        src, local = self.sources[o.ret_key], self.sources["local"]
+        if self.net_down():
+            src.stop()
+            event("info", "internet down again — staying on offline music")
+            self._outage_clear_return()
+            return False
+        ok, why = src.eligible()
+        if not ok:                                  # e.g. disabled since the pre-start
+            self._outage_return_failed(now, why)
+            return False
+        if not src.alive():
+            self._outage_return_failed(now, "player process exited")
+            return False
+        if self.paused:                             # paused on purpose: hand back after resume
+            return False
+        if self.ads.phase in BREAK_PHASES or self.ads.phase == "restore":
+            return False                            # hand back once the break (and its fade-up) is over
+        rem, pos = local.song_remaining(), local.track_pos()
+        if o.ret_pos is None:                       # position unknown at the pre-start: learn it now
+            o.ret_pos = pos
+        if (not local.alive() or (rem is not None and rem <= 1.5)
+                or (pos is not None and pos != o.ret_pos)):
+            return self._outage_hand_back(now, crossfade=False)
+        if now - o.ret_ready_at - o.ret_wait_paused >= cfg["outage_return_max_wait"]:
+            return self._outage_hand_back(now, crossfade=True)
+        return False
+
+    def _outage_hand_back(self, now, crossfade):
+        cfg = self.config.data
+        o = self.outage
+        k = o.ret_key
+        try:
+            self.sources[k].resume(paused_for=now - o.ret_ready_at)   # still at volume 0
+        except Exception as e:
+            self._outage_return_failed(now, f"resume failed: {e}")
+            return False
+        if crossfade:                               # a long local song: don't wait any longer
+            self.start_fade([("local", 100, 0), (k, 0, 100)], cfg["outage_fade_seconds"], now)
+        else:
+            self.sources["local"].stop()
+            self.start_fade([(k, 0, 100)], cfg["outage_return_fade_seconds"], now)
+        self.current = k
+        self.started_at = now
+        self.monitor.last_sound = now
+        self.np = None
+        self.paused = False
+        self.last_reason = "internet back"
+        o.phase = "fade_back"
+        return True
+
+    def _outage_return_failed(self, now, reason):
+        o = self.outage
+        src = self.sources[o.ret_key]
+        src.stop()
+        event("error", f"{src.label} failed: {reason}")
+        self.cooldown[o.ret_key] = now + self.config.data["cooldown_seconds"]
+        self._outage_clear_return()                 # next tick pre-starts the next source
+
+    def _outage_clear_return(self):
+        o = self.outage
+        o.phase, o.ret_key, o.ret_ready_at, o.ret_pos = "on_local", None, None, None
+        o.ret_wait_paused = 0.0
+
+    def _outage_fade_back(self, now):
+        if self.current is None:                    # starting from waiting failed
+            self.fade = None
+            self.outage.phase = "waiting"
+            return True
+        if not self.fade_step(now):
+            return True
+        if self.current != "local":
+            self.sources["local"].stop()
+        event("info", f"back on {self.sources[self.current].label}")
+        self.outage = OutageState()
+        return True
+
+    # ---- ads layer (a short ad between songs every N minutes of music)
+    def ads_cfg(self):
+        """The ads settings, garbage (hand-edited config) replaced by defaults so tick() never crashes."""
+        cfg, d = self.config.data, DEFAULT_CONFIG
+
+        def num(k, lo, hi):
+            v = cfg.get(k)
+            ok = isinstance(v, (int, float)) and not isinstance(v, bool) and lo <= v <= hi
+            return v if ok else d[k]
+        items = cfg.get("ads_items")
+        return {"enabled": cfg.get("ads_enabled") is True,
+                "interval": _int_or(cfg.get("ads_interval_minutes"), d["ads_interval_minutes"], 1, 240),
+                "order": cfg.get("ads_order") if cfg.get("ads_order") in ("in_order", "shuffle") else d["ads_order"],
+                "timing": cfg.get("ads_timing") if cfg.get("ads_timing") in ("song_end", "interval") else d["ads_timing"],
+                "fade_down": num("ads_fade_down_seconds", 0, 60), "fade_up": num("ads_fade_up_seconds", 0, 60),
+                "gap": num("ads_gap_seconds", 0, 60), "max_wait": num("ads_max_wait_seconds", 0, 3600),
+                "loudness": ads_lufs(cfg.get("ads_loudness_lufs")),
+                "items": items if isinstance(items, dict) else {}}
+
+    def ads_reconcile(self):
+        """ads_items matches the files in the ads folder (startup and the Rescan button)."""
+        if not os.path.isdir(ADS_DIR):              # folder missing or unmounted: never wipe the library
+            return
+        cfg = self.config
+        with cfg.lock:
+            new = reconcile_ads(cfg.data.get("ads_items"), ads_files(ADS_DIR))
+            if new != cfg.data.get("ads_items"):
+                cfg.data["ads_items"] = new
+                cfg.save()
+
+    def ads_status(self):
+        """Read from the HTTP thread: copy what the loop may change before using it."""
+        c, a = self.ads_cfg(), self.ads
+        phase, ad, music = a.phase, a.ad, a.music_seconds
+        count = sum(1 for it in c["items"].values() if isinstance(it, dict) and it.get("enabled") is True)
+        counting = (c["enabled"] and phase == "idle" and self.playing and not self.paused
+                    and not self.cast.active)       # the timer only runs while music plays
+        return {"enabled": c["enabled"], "phase": phase,
+                "ad": os.path.splitext(ad)[0] if phase in BREAK_PHASES and ad else None,
+                "next_in": max(0, int(c["interval"] * 60 - music)) if counting else None,
+                "enabled_count": count}
+
+    def ads_due(self):
+        c = self.ads_cfg()
+        return c["enabled"] and self.ads.music_seconds >= c["interval"] * 60
+
+    def _ads_phase(self, phase, now):
+        self.ads.phase, self.ads.t = phase, now
+
+    def _ads_reset(self, now):
+        """The break is over (or never happened): restart the interval timer."""
+        a = self.ads
+        a.music_seconds = 0.0
+        a.due_since = a.marker = a.due_src = a.ad = None
+        a.last_tick = now
+
+    def _ads_fade_level(self, now):
+        """The break source's level in the running ads fade (0 when there is none)."""
+        a, f = self.ads, self.fade
+        if f is None:
+            return 0
+        frac = 1.0 if f.seconds <= 0 else min(1.0, max(0.0, (now - f.start) / f.seconds))
+        for k, v0, v1 in f.parts:
+            if k == a.src:
+                return fade_level(v0, v1, frac)
+        return 0
+
+    def ads_abort(self, now, why):
+        """End a break early: stop the ad, drop the ads fade, leave the source as it is (paused or muted)
+        for `restore` to fade up once it plays again. A stopped or vanished source goes straight to idle."""
+        a = self.ads
+        if a.phase not in BREAK_PHASES:
+            return
+        if self.ad_player.alive():
+            self.ad_player.stop()                   # our own stop: never counted as a failure
+        a.level = self._ads_fade_level(now) if a.phase in ("fading_down", "fading_up") else 0
+        if a.phase in ("fading_down", "fading_up"):
+            self.fade = None
+        log.info(f"ad break ended early ({why})")
+        self._ads_reset(now)
+        if (a.src is None or not self.playing or self.current != a.src
+                or not self.sources[a.src].alive()):
+            a.src, a.src_paused = None, False
+            self._ads_phase("idle", now)
+        else:
+            self._ads_phase("restore", now)
+
+    @staticmethod
+    def _ad_ok(it):
+        """A well-formed ads_items entry (what AdPicker needs)."""
+        return (isinstance(it, dict) and isinstance(it.get("pos"), (int, float))
+                and not isinstance(it.get("pos"), bool))
+
+    def _ads_split(self, items):
+        """(playable items, names of enabled but malformed items)."""
+        good = {n: it for n, it in items.items() if self._ad_ok(it)}
+        bad = [n for n, it in items.items() if not self._ad_ok(it) and isinstance(it, dict) and it.get("enabled")]
+        return good, bad
+
+    def _ad_failed(self, name, why, now):
+        """Count a failed ad (when it is still in the list); 3 in a row disable it."""
+        event("warning", f"ad failed — {name} ({why})")
+        with self.config.lock:
+            it = self.ads_cfg()["items"].get(name) if isinstance(name, str) else None
+            if not isinstance(it, dict):
+                return
+            it["fails"] = _int_or(it.get("fails"), 0, 0) + 1
+            if it["fails"] >= 3 and it.get("enabled"):
+                it["enabled"] = False
+                event("warning", f"ad disabled after 3 failures — {name}")
+            self.config.save()
+
+    def ads_skip(self, now):
+        """Skip pressed during a break. Returns a reply, or None for a normal song skip."""
+        a = self.ads
+        if a.phase == "playing_ad":
+            self.ad_player.stop()
+            event("info", f"ad skipped — {a.ad}")
+            self._ads_phase("gap_out", now)
+            return {"ok": True, "msg": "ad skipped"}
+        if a.phase in ("fading_down", "gap_in"):
+            self.ads_abort(now, "skip")
+        return None                                 # gap_out / fading_up: the fade carries on
+
+    def _ads_done(self, now):
+        a = self.ads
+        a.quiet_until = now + AD_QUIET_SECONDS
+        self._ads_reset(now)
+        a.src = None
+        self._ads_phase("idle", now)
+
+    def ads_tick(self, now):
+        """True while an ad break owns playback (tick() must not touch it)."""
+        a, c = self.ads, self.ads_cfg()
+        if a.phase == "idle":
+            return self._ads_idle(now)
+        if a.phase == "restore":
+            return self._ads_restore(now, c)
+        if a.phase not in BREAK_PHASES:
+            return False
+        if not self.playing:                        # stopped some other way: the source is about to stop
+            self.ads_abort(now, "stopped")
+            return False
+        if (a.phase == "playing_ad" and self.current == a.src and self.started_at == a.src_started
+                and not self.sources[a.src].alive()):
+            if not a.src_dead:                      # spec §6: the ad plays out, then normal failover
+                a.src_dead = True
+                log.info("ad break: the music source stopped; failover runs after the ad")
+        elif (self.current != a.src or self.started_at != a.src_started
+                or not self.sources[a.src].alive()):
+            if self.ad_player.alive():
+                self.ad_player.stop()
+            if a.phase in ("fading_down", "fading_up"):
+                self.fade = None
+            log.info("ad break ended: the music source stopped or restarted")
+            self._ads_reset(now)
+            a.src, a.src_paused = None, False
+            self._ads_phase("idle", now)
+            return False                            # normal failover runs this tick
+        if a.phase == "fading_down":
+            if self.fade_step(now):
+                src = self.sources[a.src]
+                a.src_paused = False
+                if a.src != "radio":                # live radio keeps running at volume 0
+                    try:
+                        src.pause()
+                        a.src_paused = True
+                    except Exception as e:          # can't pause: keep it running muted, like radio
+                        log.info(f"ad break: {src.label} didn't pause ({e}); keeping it muted")
+                self._ads_phase("gap_in", now)
+            return True
+        if a.phase == "gap_in":
+            if now - a.t >= c["gap"]:
+                items, bad = self._ads_split(c["items"])
+                for n in bad:                       # hand-edited garbage: counted, disabled after 3
+                    self._ad_failed(n, "bad ads settings", now)
+                try:
+                    name = self.ad_picker.next(items, c["order"], a.last_ad)
+                except Exception as e:              # malformed hand-edited ads_items: skip this break
+                    self._ad_failed("ads list", f"bad ads settings: {type(e).__name__} {e}", now)
+                    name = None
+                    self._ads_phase("gap_out", now)
+                    return True
+                if name is None:
+                    self._ads_phase("gap_out", now)
+                    return True
+                try:
+                    self.ad_player.play(name, _int_or(items[name].get("trim_db"), 0, -6, 6))
+                except Exception as e:
+                    self._ad_failed(name, str(e) or type(e).__name__, now)
+                    self._ads_phase("gap_out", now)
+                    return True
+                a.ad, a.ad_limit, a.src_dead = name, None, False
+                event("info", f"ad break — {name}")
+                self._ads_phase("playing_ad", now)
+            return True
+        if a.phase == "playing_ad":
+            res = self.ad_player.result()
+            if res is None and a.ad_limit is None and now - a.t <= AD_OVERRUN_SECONDS:
+                d = self.ad_player.duration()       # mpv knows it once the file is open
+                if d is not None:
+                    a.ad_limit = d + AD_OVERRUN_SECONDS
+            why = None
+            if res == "failed":
+                why = "the player stopped with an error"
+            elif (res is None and self.monitor.available and now - a.t > 3
+                  and self.monitor.last_sound < a.t):
+                why = "no sound for 3 s"
+            elif res is None and now - a.t > (a.ad_limit if a.ad_limit is not None else AD_MAX_SECONDS):
+                why = "timed out"
+            if res is None and why is None:
+                return True
+            if why is not None:
+                self.ad_player.stop()
+                self._ad_failed(a.ad, why, now)
+            else:                                   # "done"
+                with self.config.lock:
+                    it = self.ads_cfg()["items"].get(a.ad)   # gone if deleted mid-ad
+                    if isinstance(it, dict):
+                        it["plays"] = _int_or(it.get("plays"), 0, 0) + 1
+                        it["last_played"] = now
+                        it["fails"] = 0
+                        self.config.save()
+                a.last_ad = a.ad
+            if a.src_dead:                          # nothing to resume: the normal failover runs this tick
+                a.src_dead = False
+                self._ads_done(now)
+                return False
+            self._ads_phase("gap_out", now)
+            return True
+        if a.phase == "gap_out":
+            if now - a.t >= c["gap"]:
+                src = self.sources[a.src]
+                if self.net_down() and src.needs_internet:
+                    # internet dropped mid-break: nothing to resume. Stop the (paused or muted) stream
+                    # here so the outage layer never fades it from 100; it fades offline music in from
+                    # silence (or waits), as if the stream had had no buffer left
+                    self.outage.no_buffer = True
+                    a.src_paused = False
+                    self.stop_current()
+                    self._ads_done(now)
+                    return True
+                if a.src_paused:
+                    try:
+                        src.resume()
+                    except Exception as e:
+                        self.switch_to(a.src, f"resume after ad failed ({e}), restarting", volume=0)
+                        a.src_started = self.started_at     # our own restart, at volume 0
+                    a.src_paused = False
+                self.start_fade([(a.src, 0, 100)], c["fade_up"], now)
+                self._ads_phase("fading_up", now)
+            return True
+        if a.phase == "fading_up":
+            if self.fade_step(now):
+                self._ads_done(now)
+            return True
+        return False
+
+    def _ads_restore(self, now, c):
+        """An aborted break left the source paused or muted: fade it up once it plays again."""
+        a = self.ads
+        k = a.src
+        if (k is None or not self.playing or self.current != k or self.started_at != a.src_started
+                or not self.sources[k].alive()):
+            a.src, a.src_paused = None, False       # stopped, switched or restarted (at 100): nothing to do
+            self._ads_phase("idle", now)
+            return False
+        if self.paused:
+            return False                            # resume fades it up
+        src = self.sources[k]
+        if a.src_paused:                            # skipped in gap_in: the break's pause is still on
+            a.src_paused = False
+            try:
+                src.resume()
+            except Exception as e:
+                self.switch_to(k, f"resume after ad failed ({e}), restarting")
+                a.src = None
+                self._ads_phase("idle", now)
+                return False
+        self.start_fade([(k, a.level, 100)], c["fade_up"], now)
+        self._ads_phase("fading_up", now)
+        return True
+
+    def _ads_idle(self, now):
+        a, c = self.ads, self.ads_cfg()
+        last, a.last_tick = a.last_tick, now
+        if not (self.playing and self.current and not self.paused):
+            a.due_since = a.marker = a.due_src = None   # song-end wait starts over once music plays
+            return False
+        if last is not None:
+            a.music_seconds += max(0.0, min(now - last, AD_MAX_TICK_COUNT))
+        if not self.ads_due():
+            a.due_since = a.marker = a.due_src = None   # (switched off, or a new interval): arm afresh when due
+            return False
+        if self.outage.phase not in ("none", "on_local"):
+            return False
+        good, bad = self._ads_split(c["items"])
+        if not bad and not any(it.get("enabled") for it in good.values()):
+            return False                            # nothing to play: no break, the timer keeps counting
+        src = self.sources[self.current]
+        if a.due_since is None or a.due_src != self.current:   # newly due, or another source: (re-)arm
+            a.due_since, a.marker, a.due_src = now, src.track_marker(), self.current
+        if c["timing"] != "interval":
+            rem = src.song_remaining()
+            if not ((rem is not None and rem <= AD_SONG_END_SECONDS) or src.track_marker() != a.marker
+                    or now - a.due_since >= c["max_wait"]):
+                return False
+        if not any(it.get("enabled") for it in good.values()):
+            for n in bad:                           # only malformed ads: an empty break, no fade
+                self._ad_failed(n, "bad ads settings", now)
+            self._ads_reset(now)
+            return False
+        a.src, a.src_paused, a.ad, a.src_started = self.current, False, None, self.started_at
+        self.start_fade([(a.src, 100, 0)], c["fade_down"], now)
+        self._ads_phase("fading_down", now)
+        return True
+
     # ---- main loop step
     def tick(self):
         now = time.time()
@@ -1943,6 +3407,10 @@ class Engine:
                 except Exception as e:
                     log.info(f"cast receiver: {e}")
         if self.cast_tick(now):
+            return
+        if self.outage_tick(now):
+            return
+        if self.ads_tick(now):
             return
         if not self.playing:
             if self.current:
@@ -1969,13 +3437,14 @@ class Engine:
         if self.paused:                          # paused on purpose: silence is expected, don't fail over
             return
         grace_end = self.started_at + cfg["startup_grace"]
-        if self.monitor.available and now > grace_end:
+        if self.monitor.available and now > grace_end and now >= self.ads.quiet_until:
             silent_for = now - max(self.monitor.last_sound, grace_end)
             if silent_for > cfg["silence_timeout"]:
                 self.fail(f"no audio for {int(silent_for)}s")
                 return
-        # periodically try to get back to a higher-priority source
-        if now - self.last_promote > cfg["retry_minutes"] * 60:
+        # periodically try to get back to a higher-priority source (not during an outage)
+        if (self.outage.phase == "none" and not self.net_down()
+                and now - self.last_promote > cfg["retry_minutes"] * 60):
             self.last_promote = now
             for k in self.order():
                 if k == self.current:
@@ -2008,7 +3477,7 @@ class Engine:
             u = itunes_lookup(*spec["lookup"])
             h = c.fetch(u) if u else None
         if not h and spec.get("url"):
-            h = c.fetch(spec["url"], square=spec.get("square", False))
+            h = c.fetch(spec["url"], square=spec.get("square", False), key=spec.get("key"))
         if not h and spec.get("fallback_url"):
             h = c.fetch(spec["fallback_url"])
         return h
@@ -2111,12 +3580,31 @@ class Engine:
             return {"ok": False, "error": "nothing is playing"}
         if self.paused:
             return {"ok": True, "msg": "already paused", "state": "paused"}
+        if self.ads.phase in BREAK_PHASES:
+            return self._ads_pause(time.time())
+        if self.fade is not None and self.outage.phase in ("fading", "fade_back"):
+            return self._outage_pause(time.time())
         src = self.sources[self.current]
         try:
             src.pause()
         except RuntimeError as e:
             return {"ok": False, "error": str(e)}
         self.paused, self.paused_at = True, time.time()
+        event("info", f"{src.label} paused")
+        return {"ok": True, "msg": "paused", "state": "paused"}
+
+    def _ads_pause(self, now):
+        """Pause pressed during a break: stop the ad, keep the source paused; resume fades it up."""
+        a = self.ads
+        src = self.sources[self.current]
+        if not a.src_paused:                        # still running (muted or fading): pause it first
+            try:
+                src.pause()
+            except RuntimeError as e:
+                return {"ok": False, "error": str(e)}
+        self.ads_abort(now, "pause")
+        a.src_paused = False                        # the engine's own pause owns it from here
+        self.paused, self.paused_at = True, now
         event("info", f"{src.label} paused")
         return {"ok": True, "msg": "paused", "state": "paused"}
 
@@ -2127,9 +3615,17 @@ class Engine:
         paused_for = time.time() - self.paused_at
         self.paused = False
         self.monitor.last_sound = time.time()        # restart the silence timer from now
+        if self.outage.phase == "returning":
+            self.outage.ret_wait_paused += paused_for   # the max wait counts playing time only
+        offline = self.net_down() and src.needs_internet
+        if offline:
+            self.outage.no_buffer = True             # the next tick fades to offline music / waits
         try:
             src.resume(paused_for)
         except RuntimeError as e:
+            if offline:                              # can't restart a stream offline: the outage layer takes over
+                self.stop_current()
+                return {"ok": True, "msg": "internet down — switching to offline music", "state": "playing"}
             self.switch_to(self.current, f"resume failed ({e}), restarting")
             return {"ok": True, "msg": "restarted (couldn't resume)", "state": "playing"}
         event("info", f"{src.label} resumed")
@@ -2162,10 +3658,22 @@ class Engine:
         elif a == "stop":
             self.paused = False
             self.set_playing(False)
+            k = self.ads.src if self.ads.phase in BREAK_PHASES or self.ads.phase == "restore" else None
+            if k:                                    # mid-break: stop the ad and the music now
+                self.ads_abort(time.time(), "stop")
+                self.ads.src, self.ads.src_paused = None, False
+                self._ads_phase("idle", time.time())
+                if self.current == k:
+                    self.stop_current()
+                    event("info", "playback stopped")
+                self.sources[k].set_volume(100)      # its next start isn't silent
             return {"ok": True, "msg": "stopped", "state": "stopped"}
         elif a == "next":
             if not self.playing or not self.current:
                 return {"ok": False, "error": "nothing is playing"}
+            r = self.ads_skip(time.time())
+            if r is not None:                            # skipped the ad itself
+                return r
             self._resume()                               # skipping while paused also un-pauses
             src = self.sources[self.current]
             try:
@@ -2179,7 +3687,12 @@ class Engine:
                 return {"ok": False, "error": "nothing is playing"}
             src = self.sources[self.current]
             if not hasattr(src, "prev"):
-                return {"ok": False, "error": "previous only works on Internet Radio (it goes back a station)"}
+                return {"ok": False, "error": f"Previous isn't available for {src.label}"}
+            now = time.time()
+            if self.ads.phase == "playing_ad":          # like Skip: ends the ad, the station stays
+                return self.ads_skip(now)
+            if self.ads.phase in BREAK_PHASES:          # restore fades the new station up from the break's level
+                self.ads_abort(now, "previous")
             self._resume()
             try:
                 msg = src.prev() or "back a station"
@@ -2189,9 +3702,11 @@ class Engine:
             return {"ok": True, "msg": msg}
         elif a == "restart_if_current":
             if self.playing and self.current == cmd.get("source"):
+                if self.sources[self.current].needs_internet and self.outage_busy():
+                    return None                      # the return path restarts it once the internet is back
                 self.switch_to(self.current, cmd.get("reason", "settings changed"))
         elif a == "reconcile_priority":
-            if self.playing:
+            if self.playing and not self.outage_busy():   # during an outage the return path applies it
                 top = self.pick()
                 if top and top != self.current:
                     self.switch_to(top, "priority changed from web UI")
@@ -2217,12 +3732,75 @@ class Engine:
             if self.current == cmd.get("source"):
                 self.stop_current()
                 self.last_reason = f"{SOURCE_LABELS[cmd['source']]} turned off or unlinked from web UI"
+        elif a == "ads_settings":
+            cfg = self.config
+            s = cmd.get("settings", cmd)
+            with cfg.lock:
+                d = cfg.data
+                was_on = d.get("ads_enabled") is True
+                if "enabled" in s:
+                    d["ads_enabled"] = s["enabled"] is True
+                if "interval_minutes" in s:
+                    v = s["interval_minutes"]
+                    try:
+                        v = int(v.strip()) if isinstance(v, str) else v     # "30" from a form
+                    except ValueError:
+                        pass
+                    d["ads_interval_minutes"] = _int_or(v, _int_or(d.get("ads_interval_minutes"), 15, 1, 240), 1, 240)
+                if s.get("order") in ("in_order", "shuffle"):
+                    d["ads_order"] = s["order"]
+                if s.get("timing") in ("song_end", "interval"):
+                    d["ads_timing"] = s["timing"]
+                if d["ads_enabled"] and not was_on:
+                    self.ads.music_seconds = 0.0        # turning ads on never plays one at once
+                    self.ads.due_since = self.ads.marker = self.ads.due_src = None
+                cfg.save()
+            event("info", "ads settings saved")
+            return {"ok": True}
+        elif a == "ads_rescan":
+            self.ads_reconcile()
+            return {"ok": True}
+        elif a == "ads_update":
+            cfg = self.config
+            name = cmd.get("name")
+            with cfg.lock:
+                items = cfg.data.get("ads_items")
+                it = items.get(name) if isinstance(items, dict) else None
+                if not isinstance(it, dict):
+                    return {"ok": False, "error": "no such ad"}
+                if "enabled" in cmd:
+                    on = cmd["enabled"] is True
+                    if on and not it.get("enabled"):
+                        it["fails"] = 0
+                    it["enabled"] = on
+                if "trim_db" in cmd:
+                    v = cmd["trim_db"]
+                    try:
+                        v = int(v.strip()) if isinstance(v, str) else v     # "3" from a form
+                    except ValueError:
+                        pass
+                    try:
+                        it["trim_db"] = _int_or(v, it.get("trim_db", 0), -6, 6)
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+                if cmd.get("move") in ("up", "down"):
+                    names = sorted((n for n, v in items.items() if isinstance(v, dict)),
+                                   key=lambda n: _int_or(items[n].get("pos"), 0))
+                    i = names.index(name)
+                    j = i - 1 if cmd["move"] == "up" else i + 1
+                    if 0 <= j < len(names):
+                        names[i], names[j] = names[j], names[i]
+                    for pos, n in enumerate(names):
+                        items[n]["pos"] = pos
+                cfg.save()
+            return {"ok": True}
 
     # ---- synchronous commands (from HTTP thread)
     def command(self, cmd):
         a = cmd.get("action")
         cfg = self.config
-        if a in ("play", "pause", "resume", "toggle", "stop", "next", "prev"):
+        if a in ("play", "pause", "resume", "toggle", "stop", "next", "prev",
+                 "ads_settings", "ads_rescan", "ads_update"):
             reply = queue.Queue()                    # run on the engine loop, wait for the result
             self.cmdq.put({**cmd, "_reply": reply})
             try:
@@ -2343,6 +3921,8 @@ class Engine:
                 ref = spotify_uri(ref)
             elif k == "pandora":
                 ref = pandora_station_ref(ref)
+            elif k == "mediaserver" and not mediaserver.valid_ref(ref):
+                return {"ok": False, "error": "pick items with \"Add from server\""}
             with cfg.lock:
                 pls = cfg.src(k)["playlists"]
                 if any(p["ref"] == ref for p in pls):
@@ -2373,14 +3953,23 @@ class Engine:
             allowed = {"device_name": str, "boot_behavior": str, "silence_timeout": int,
                        "silence_threshold": int, "startup_grace": int, "retry_minutes": int,
                        "cooldown_seconds": int, "cast_grace_seconds": int, "radio_art_lookup": bool,
-                       "update_channel": str, "update_daily_check": bool}
+                       "update_channel": str, "update_daily_check": bool,
+                       "outage_enabled": bool, "outage_check_seconds": int, "outage_stable_seconds": int,
+                       "outage_fade_seconds": int, "outage_buffer_margin": int,
+                       "outage_fadein_seconds": int, "outage_return_fade_seconds": int}
             with cfg.lock:
                 old_name = cfg.data["device_name"]
                 for k, t in allowed.items():
                     if k in cmd["settings"]:
                         cfg.data[k] = t(cmd["settings"][k])
                 cfg.data["cast_grace_seconds"] = min(120, max(3, cfg.data["cast_grace_seconds"]))
-                if cfg.data["update_channel"] not in ("stable", "test"):
+                for k, lo, hi in (("outage_check_seconds", 2, 60), ("outage_stable_seconds", 10, 600),
+                                  ("outage_fade_seconds", 1, 30), ("outage_buffer_margin", 3, 60),
+                                  ("outage_fadein_seconds", 1, 30), ("outage_return_fade_seconds", 1, 30)):
+                    cfg.data[k] = min(hi, max(lo, cfg.data[k]))
+                if cfg.data["update_channel"] == "test":        # saved by versions before beta releases
+                    cfg.data["update_channel"] = "beta"
+                if cfg.data["update_channel"] not in ("stable", "beta"):
                     cfg.data["update_channel"] = "stable"
                 if cfg.data["boot_behavior"] not in ("always", "resume", "stopped"):
                     cfg.data["boot_behavior"] = "always"
@@ -2462,6 +4051,91 @@ class Engine:
                 return {"ok": True, "stations": self.sources["pandora"].stations()}
             except Exception as e:
                 return {"ok": False, "error": str(e)}
+        if a == "mediaserver_set_account":
+            ms = self.sources["mediaserver"]
+            kind = cmd.get("type") or "subsonic"
+            if kind not in mediaserver.ADAPTERS:
+                return {"ok": False, "error": "unknown server type"}
+            try:
+                url = mediaserver.normalize_url(cmd.get("url"))
+            except mediaserver.MediaServerError as e:
+                return {"ok": False, "error": e.message}
+            user = str(cmd.get("username") or "").strip()
+            pw = str(cmd.get("password") or "")
+            if not user:
+                return {"ok": False, "error": "username is required"}
+            old = dict(cfg.src("mediaserver"))
+            same_login = url == old.get("url") and user == old.get("username")
+            if not pw:
+                if not (same_login and old.get("password")):
+                    return {"ok": False, "error": "password is required"}
+                pw = old["password"]
+            trial = {"type": kind, "url": url, "username": user, "password": pw,
+                     "auth": old.get("auth", "token") if same_login else "token"}
+            try:
+                ad = mediaserver.make_adapter(trial)
+                info = ad.ping()
+                libs = ad.libraries()
+            except mediaserver.MediaServerError as e:
+                return {"ok": False, "error": e.message}
+            with cfg.lock:
+                c = cfg.src("mediaserver")
+                changed = any(c.get(k) != v for k, v in (("type", kind), ("url", url), ("username", user),
+                                                         ("password", pw)))
+                c.update(type=kind, url=url, username=user, password=pw, auth=ad.auth,
+                         server_name=info.name, server_version=info.version,
+                         libraries=[{"id": l.id, "name": l.name} for l in libs])
+                if c.get("library") and c["library"] not in {l.id for l in libs}:
+                    c["library"] = ""
+                cfg.save()
+            ms.err = ""
+            ms.refresh_lan(url)
+            host = urllib.parse.urlsplit(url).hostname
+            event("info", f"Media Server: logged in to {info.name} at {host}")
+            if changed:
+                self.cmdq.put({"action": "restart_if_current", "source": "mediaserver",
+                               "reason": "media server login changed"})
+            self.cmdq.put({"action": "reconcile_priority"})
+            what = f"{info.name} {info.version}".strip()
+            return {"ok": True, "count": len(libs),
+                    "msg": f"Connected to {what} · {len(libs)} librar{'y' if len(libs) == 1 else 'ies'}"}
+        if a == "mediaserver_forget":
+            self.cmdq.put({"action": "stop_source", "source": "mediaserver"})
+            with cfg.lock:
+                cfg.src("mediaserver").update(url="", username="", password="", auth="token", server_name="",
+                                              server_version="", libraries=[], library="", playlists=[],
+                                              active=0)
+                cfg.save()
+            self.sources["mediaserver"].err = ""
+            event("info", "Media Server: login removed from this box")
+            return {"ok": True}
+        if a == "mediaserver_items":
+            ms = self.sources["mediaserver"]
+            if not ms.has_login():
+                return {"ok": False, "error": "log in to your media server first"}
+            ad = ms.adapter()
+            try:
+                items = ad.items()
+            except mediaserver.MediaServerError as e:
+                return {"ok": False, "error": e.message}
+            finally:
+                ms.keep_auth(ad)
+            return {"ok": True, "items": [{"ref": i.ref, "name": i.name, "count": i.count, "kind": i.kind}
+                                          for i in items]}
+        if a == "mediaserver_set_options":
+            with cfg.lock:
+                c = cfg.src("mediaserver")
+                old = (c.get("library", ""), c.get("quality", "original"))
+                lib = str(cmd.get("library") or "")
+                if lib and lib not in {str(l.get("id")) for l in c.get("libraries") or []}:
+                    return {"ok": False, "error": "unknown library"}
+                q = cmd.get("quality") if cmd.get("quality") in mediaserver.QUALITY else "original"
+                c.update(library=lib, quality=q, report_plays=cmd.get("report_plays") is True)
+                cfg.save()
+            if (lib, q) != old:
+                self.cmdq.put({"action": "restart_if_current", "source": "mediaserver",
+                               "reason": "media server settings changed"})
+            return {"ok": True}
         if a == "radio_test":
             return {"ok": True, "results": self.sources["radio"].test_all()}
         if a == "test_source":
@@ -2514,10 +4188,13 @@ class Engine:
             })
         sp = self.sources["spotify"]
         pd = self.sources["pandora"]
+        ms = self.sources["mediaserver"]
+        msc = cfg["sources"]["mediaserver"]
         vol, muted = self.sink_state()
         return {
             "version": VERSION, "playing": self.playing, "current": self.current, "starting": self.starting,
             "current_label": SOURCE_LABELS.get(self.current, ""),
+            "can_prev": bool(self.current and hasattr(self.sources.get(self.current), "prev")),
             "since": int(now - self.started_at) if self.current else 0,
             "now_playing": self.np, "art": self.np_art if self.current else None,
             "last_reason": self.last_reason,
@@ -2536,10 +4213,28 @@ class Engine:
             "ytmusic": {"cookies": os.path.exists(YT_COOKIES), "updating": self.ytdlp_updating},
             "pandora": {"installed": pd.lib_ok(), "email": pd.account()[0], "has_password": bool(pd.account()[1]),
                         "quality": cfg["sources"]["pandora"].get("quality", "high"), "error": pd.err},
+            "mediaserver": {"configured": ms.has_login(), "type": msc.get("type", "subsonic"),
+                            "type_label": mediaserver.TYPE_LABELS.get(msc.get("type", "subsonic"), ""),
+                            "types": mediaserver.TYPE_LABELS,
+                            "url": msc.get("url", ""), "username": msc.get("username", ""),
+                            "has_password": bool(msc.get("password")),
+                            "server_name": msc.get("server_name", ""), "server_version": msc.get("server_version", ""),
+                            "libraries": msc.get("libraries") or [], "library": msc.get("library", ""),
+                            "quality": msc.get("quality", "original"), "report_plays": msc.get("report_plays", True),
+                            "lan": bool(msc.get("url")) and not ms.needs_internet,
+                            "password_sent": msc.get("auth") == "enc", "error": ms.err},
             "settings": {k: cfg[k] for k in ("device_name", "boot_behavior", "silence_timeout",
                                              "silence_threshold", "startup_grace", "retry_minutes",
                                              "cooldown_seconds", "sink", "cast_grace_seconds",
-                                             "radio_art_lookup", "update_channel", "update_daily_check")},
+                                             "radio_art_lookup", "update_channel", "update_daily_check",
+                                             "outage_enabled", "outage_check_seconds",
+                                             "outage_stable_seconds", "outage_fade_seconds",
+                                             "outage_buffer_margin", "outage_fadein_seconds",
+                                             "outage_return_fade_seconds")},
+            "outage": {"phase": self.outage.phase, "online": self.net.online,
+                       "since": int(now - self.outage.since) if self.outage.phase != "none" else 0,
+                       "returning_to": SOURCE_LABELS.get(self.outage.ret_key), "enabled": bool(cfg["outage_enabled"])},
+            "ads": self.ads_status(),
             "events": list(EVENTS)[-15:][::-1],
             "cast": self.cast_status(now),
             "airplay": {"available": self.airplay.available(), "password_set": bool(self.airplay.password()),
@@ -2558,6 +4253,7 @@ class Engine:
 
         def shutdown(*_):
             event("info", "shutting down")
+            self.ad_player.stop()
             for s in self.sources.values():
                 s.stop()
             self.sources["spotify"].stop_pairing()
@@ -2567,6 +4263,7 @@ class Engine:
 
         signal.signal(signal.SIGTERM, shutdown)
         signal.signal(signal.SIGINT, shutdown)
+        self.net.start()
         while True:
             try:
                 while True:
@@ -2581,7 +4278,30 @@ class Engine:
                 event("error", f"loop error: {e}")
                 time.sleep(2)
             sd_notify("WATCHDOG=1")
-            time.sleep(1)
+            time.sleep(self.loop_delay())
+
+    def loop_delay(self):
+        """Seconds between ticks: fast while a fade runs or a return waits for the song end."""
+        return 0.1 if (self.fade or self.outage.phase == "returning"
+                       or self.ads.phase in ("gap_in", "gap_out")) else 1
+
+    def start_fade(self, parts, seconds, now):
+        self.fade = Fade(list(parts), now, seconds)
+        for key, v0, _ in parts:
+            self.sources[key].set_volume(v0)
+
+    def fade_step(self, now):
+        """Apply the current fade level; True (and fade cleared) once it has finished."""
+        f = self.fade
+        if f is None:
+            return True                  # True = no fade pending
+        done = now >= f.start + f.seconds
+        frac = 1.0 if done or f.seconds <= 0 else (now - f.start) / f.seconds
+        for key, v0, v1 in f.parts:
+            self.sources[key].set_volume(fade_level(v0, v1, frac))
+        if done:
+            self.fade = None
+        return done
 
 
 def make_handler(engine):
@@ -2666,18 +4386,20 @@ class ArtCache:
             pass
         return p
 
-    def fetch(self, url, square=False):
-        """Download url (once) and return its hash, or None if it isn't a usable image."""
+    def fetch(self, url, square=False, key=None):
+        """Download url (once) and return its hash, or None if it isn't a usable image. key, when given,
+        names the image in the cache instead of the URL (for URLs that change every time, e.g. signed ones)."""
         if not url or not url.startswith(("http://", "https://")):
             return None
-        h = self.key_hash(url)
+        key = key or url
+        h = self.key_hash(key)
         if self.path(h):
             return h
-        if time.time() - self.failed.get(url, 0) < 600:
+        if time.time() - self.failed.get(key, 0) < 600:
             return None
         data = self._download(url)
-        if data is None or self.put_bytes(data, key=url, square=square) is None:
-            self.failed[url] = time.time()
+        if data is None or self.put_bytes(data, key=key, square=square) is None:
+            self.failed[key] = time.time()
             if len(self.failed) > 500:
                 self.failed.clear()
             return None
@@ -2919,23 +4641,348 @@ def search(q, country="US", limit=40, session=None, servers=None):
         return out
     raise SearchUnavailable(f"station directory unreachable ({last})")
 STREAMER_EOF_RADIO_SEARCH_PY
+
+cat > /opt/streamer/mediaserver.py <<'STREAMER_EOF_MEDIASERVER_PY'
+#!/usr/bin/env python3
+"""Canopy Audio — media server adapters.
+
+One adapter per kind of server, all with the same small interface, so the engine's Media Server source
+plays any of them the same way: mpv gets a stream URL per song. v1 has the Subsonic API adapter, which
+covers Navidrome, Gonic, Airsonic(-Advanced), Nextcloud Music, Ampache, Supysonic, LMS and Funkwhale.
+
+Every request carries a fresh salted token (t = md5(password + salt)), never the password itself, unless
+the server refuses tokens (Subsonic error 41, e.g. LDAP users); then the password goes hex-encoded
+("enc:"). Stream and cover URLs carry those parameters too, so anything that writes a URL into a log or
+an event goes through redact() first.
+"""
+import hashlib
+import ipaddress
+import re
+import secrets
+import socket
+import urllib.parse
+from dataclasses import dataclass
+
+import requests
+
+API_VERSION = "1.16.1"
+CLIENT = "CanopyAudio"
+TIMEOUT = 8.0
+BATCH = 200                       # songs per random-mix request (Subsonic allows up to 500)
+GENRES_MAX = 40                   # genres offered on the import page, biggest first
+
+QUALITY = {                       # stream quality setting -> extra stream parameters
+    "original": {},
+    "320": {"format": "mp3", "maxBitRate": "320"},
+    "192": {"format": "mp3", "maxBitRate": "192"},
+    "128": {"format": "mp3", "maxBitRate": "128"},
+}
+
+_SECRET = re.compile(r"((?:^|[?&;\s])(?:t|s|p|u)=)[^&\s\"'<>]*")
+_REF = re.compile(r"^(playlist:[^\s]{1,200}|starred|random|random:genre:.{1,100})$")
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")         # carrier-grade NAT, also Tailscale
+
+
+def redact(text):
+    """Hide every auth parameter (t, s, p, u) in a URL or a log line."""
+    return _SECRET.sub(r"\1***", str(text or ""))
+
+
+def valid_ref(ref):
+    return isinstance(ref, str) and bool(_REF.match(ref))
+
+
+def is_random(ref):
+    return isinstance(ref, str) and (ref == "random" or ref.startswith("random:"))
+
+
+class MediaServerError(Exception):
+    """A server call failed. kind: auth, unreachable, tls, not_server, denied, not_found, bad_url, other."""
+
+    def __init__(self, message, kind="other"):
+        super().__init__(message)
+        self.message = message
+        self.kind = kind
+
+
+@dataclass
+class ServerInfo:
+    name: str
+    version: str
+
+
+@dataclass
+class Library:
+    id: str
+    name: str
+
+
+@dataclass
+class Item:
+    ref: str
+    name: str
+    count: int = None
+    kind: str = "playlist"        # playlist | starred | random | genre
+
+
+@dataclass
+class Song:
+    id: str
+    title: str
+    artist: str
+    album: str
+    duration: int
+    cover_id: str
+
+
+def normalize_url(url):
+    """'music.example.com/rest/' -> 'https://music.example.com'. Keeps a path prefix (/navidrome)."""
+    url = str(url or "").strip()
+    if url and "://" not in url:
+        url = "http://" + url
+    p = urllib.parse.urlsplit(url)
+    if p.scheme not in ("http", "https") or not p.hostname:
+        raise MediaServerError("Enter the server address, like http://192.168.1.10:4533 or https://music.example.com",
+                               "bad_url")
+    if p.username or p.password or p.query or p.fragment:
+        raise MediaServerError("Enter just the server address, without a login, ? or #", "bad_url")
+    path = p.path.rstrip("/")
+    if path.endswith("/rest"):
+        path = path[:-5]
+    return urllib.parse.urlunsplit((p.scheme, p.netloc, path.rstrip("/"), "", ""))
+
+
+def _ip_is_lan(ip):
+    return ip.is_private or ip.is_loopback or ip.is_link_local or (ip.version == 4 and ip in _CGNAT)
+
+
+def host_is_lan(host, resolve=True):
+    """True if the host is on the local network, False if it's on the internet, None if it can't be told
+    (the name doesn't resolve). A name counts as local only when every address it resolves to is local."""
+    host = (host or "").strip().strip("[]").rstrip(".").lower()
+    if not host:
+        return None
+    try:
+        return _ip_is_lan(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    if host.endswith(".local") or "." not in host:
+        return True
+    if not resolve:
+        return None
+    try:
+        addrs = {a[4][0] for a in socket.getaddrinfo(host, None)}
+    except (OSError, UnicodeError):
+        return None
+    try:
+        return bool(addrs) and all(_ip_is_lan(ipaddress.ip_address(a.split("%")[0])) for a in addrs)
+    except ValueError:
+        return None
+
+
+class Adapter:
+    """What the Media Server source needs from a server. Every method may raise MediaServerError."""
+    kind = ""
+    label = ""
+
+    def ping(self):                                            # -> ServerInfo
+        raise NotImplementedError
+
+    def libraries(self):                                       # -> [Library]
+        raise NotImplementedError
+
+    def items(self):                                           # -> [Item] for the import page
+        raise NotImplementedError
+
+    def songs(self, ref, library="", limit=None, exclude=()):  # -> [Song]
+        raise NotImplementedError
+
+    def stream_url(self, song, quality="original"):           # -> str
+        raise NotImplementedError
+
+    def cover(self, song):                                     # -> (url, cache_key) or None
+        raise NotImplementedError
+
+    def report(self, song, finished):                          # play reporting ("scrobble")
+        raise NotImplementedError
+
+
+class SubsonicAdapter(Adapter):
+    kind = "subsonic"
+    label = "Subsonic / Navidrome"
+
+    def __init__(self, url, username, password, auth="token", session=None, timeout=TIMEOUT):
+        self.base = normalize_url(url)
+        self.host = urllib.parse.urlsplit(self.base).hostname or ""
+        self.username = str(username or "")
+        self.password = str(password or "")
+        self.auth = "enc" if auth == "enc" else "token"
+        self.session = session or requests.Session()
+        self.timeout = timeout
+
+    # ---- requests
+    def auth_params(self):
+        if self.auth == "enc":
+            return {"u": self.username, "p": "enc:" + self.password.encode().hex()}
+        salt = secrets.token_hex(6)
+        return {"u": self.username, "t": hashlib.md5((self.password + salt).encode()).hexdigest(), "s": salt}
+
+    def _params(self, params):
+        out = {"v": API_VERSION, "c": CLIENT, "f": "json", **self.auth_params()}
+        out.update({k: v for k, v in params.items() if v not in (None, "")})
+        return out
+
+    def url(self, method, **params):
+        """A ready-to-use URL (stream, cover art) with fresh auth parameters."""
+        return f"{self.base}/rest/{method}?" + urllib.parse.urlencode(self._params(params))
+
+    def call(self, method, **params):
+        try:
+            r = self.session.get(f"{self.base}/rest/{method}", params=self._params(params), timeout=self.timeout)
+        except requests.exceptions.SSLError as e:
+            raise MediaServerError("The server's HTTPS certificate isn't trusted", "tls") from e
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            raise MediaServerError(f"Can't reach the server at {self.base}", "unreachable") from e
+        except requests.exceptions.RequestException as e:
+            raise MediaServerError(f"Request to the server failed ({e.__class__.__name__})", "unreachable") from e
+        try:
+            body = r.json()["subsonic-response"]
+            if not isinstance(body, dict):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise MediaServerError("That address doesn't look like a Subsonic/Navidrome server "
+                                   "(check the port, or try adding or removing a path like /navidrome)",
+                                   "not_server") from None
+        if body.get("status") == "ok":
+            return body
+        err = body.get("error") if isinstance(body.get("error"), dict) else {}
+        code = err.get("code")
+        if code == 41 and self.auth == "token":       # token auth not supported (LDAP users): send the password
+            self.auth = "enc"
+            return self.call(method, **params)
+        if code in (40, 41, 44):
+            raise MediaServerError("Wrong username or password", "auth")
+        if code == 50:
+            raise MediaServerError("This user isn't allowed to do that on the server", "denied")
+        if code == 70:
+            raise MediaServerError("Not found on the server (was it deleted?)", "not_found")
+        raise MediaServerError(f"The server said: {redact(err.get('message') or 'error ' + str(code))}", "other")
+
+    # ---- interface
+    def ping(self):
+        b = self.call("ping")
+        name = str(b.get("type") or "Subsonic server")
+        name = {"navidrome": "Navidrome", "gonic": "Gonic", "airsonic": "Airsonic",
+                "ampache": "Ampache", "funkwhale": "Funkwhale", "lms": "LMS"}.get(name.lower(), name)
+        return ServerInfo(name=name, version=str(b.get("serverVersion") or b.get("version") or ""))
+
+    def libraries(self):
+        mf = (self.call("getMusicFolders").get("musicFolders") or {}).get("musicFolder") or []
+        return [Library(id=str(f.get("id")), name=str(f.get("name") or f.get("id")))
+                for f in mf if isinstance(f, dict) and f.get("id") is not None]
+
+    def playlists(self):
+        pls = (self.call("getPlaylists").get("playlists") or {}).get("playlist") or []
+        return [Item(ref=f"playlist:{p['id']}", name=str(p.get("name") or p["id"]),
+                     count=p.get("songCount"), kind="playlist")
+                for p in pls if isinstance(p, dict) and p.get("id") is not None]
+
+    def genres(self):
+        try:
+            gs = (self.call("getGenres").get("genres") or {}).get("genre") or []
+        except MediaServerError as e:
+            if e.kind in ("unreachable", "tls", "auth"):
+                raise
+            return []                                  # optional on some servers
+        out = []
+        for g in gs:
+            if not isinstance(g, dict):
+                continue
+            name = str(g.get("value") or g.get("name") or "").strip()
+            if name and (g.get("songCount") or 0) > 0:
+                out.append((g.get("songCount") or 0, name))
+        out.sort(key=lambda x: (-x[0], x[1].lower()))
+        return [Item(ref=f"random:genre:{n}", name=f"Random mix: {n}", count=c, kind="genre")
+                for c, n in out[:GENRES_MAX]]
+
+    def items(self):
+        return ([Item(ref="random", name="Random mix", kind="random"),
+                 Item(ref="starred", name="Starred songs", kind="starred")]
+                + self.playlists() + self.genres())
+
+    @staticmethod
+    def _song(e):
+        if not isinstance(e, dict) or e.get("id") is None or e.get("isDir") or e.get("isVideo"):
+            return None
+        try:
+            dur = int(e.get("duration") or 0)
+        except (TypeError, ValueError):
+            dur = 0
+        return Song(id=str(e["id"]), title=str(e.get("title") or ""), artist=str(e.get("artist") or ""),
+                    album=str(e.get("album") or ""), duration=dur, cover_id=str(e.get("coverArt") or ""))
+
+    def songs(self, ref, library="", limit=None, exclude=()):
+        if not valid_ref(ref):
+            raise MediaServerError(f"Unknown item '{ref}'", "not_found")
+        lib = library or None
+        if ref.startswith("playlist:"):
+            raw = (self.call("getPlaylist", id=ref.split(":", 1)[1]).get("playlist") or {}).get("entry") or []
+        elif ref == "starred":
+            raw = (self.call("getStarred2", musicFolderId=lib).get("starred2") or {}).get("song") or []
+        else:
+            genre = ref.split(":", 2)[2] if ref.startswith("random:genre:") else None
+            size = max(1, min(500, int(limit or BATCH)))
+            raw = (self.call("getRandomSongs", size=size, genre=genre, musicFolderId=lib)
+                   .get("randomSongs") or {}).get("song") or []
+        songs = [s for s in (self._song(e) for e in raw) if s]
+        if exclude:
+            ex = set(exclude)
+            kept = [s for s in songs if s.id not in ex]
+            songs = kept or songs                      # a small library: repeats beat silence
+        return songs[:limit] if limit and not is_random(ref) else songs
+
+    def stream_url(self, song, quality="original"):
+        return self.url("stream", id=song.id, **QUALITY.get(quality, {}))
+
+    def cover(self, song):
+        if not song or not song.cover_id:
+            return None
+        return self.url("getCoverArt", id=song.cover_id, size=600), f"ms:{self.host}:{song.cover_id}"
+
+    def report(self, song, finished):
+        self.call("scrobble", id=song.id, submission="true" if finished else "false")
+
+
+ADAPTERS = {"subsonic": SubsonicAdapter}
+TYPE_LABELS = {k: a.label for k, a in ADAPTERS.items()}
+
+
+def make_adapter(cfg, session=None):
+    """Adapter for a Media Server source config dict (type, url, username, password, auth)."""
+    cls = ADAPTERS.get(cfg.get("type") or "subsonic")
+    if cls is None:
+        raise MediaServerError(f"Unknown server type '{cfg.get('type')}'", "other")
+    return cls(cfg.get("url", ""), cfg.get("username", ""), cfg.get("password", ""),
+               auth=cfg.get("auth", "token"), session=session)
+STREAMER_EOF_MEDIASERVER_PY
 cat > /opt/streamer/updates.py <<'STREAMER_EOF_UPDATES_PY'
 #!/usr/bin/env python3
 """Canopy Audio updates: version numbers and GitHub releases.
 
 Pure logic shared by the web page (System -> Updates) and the root helper /usr/local/sbin/canopy-update.
-Versions are MAJOR.MINOR.PATCH, and test builds are MAJOR.MINOR.PATCH-test.N, which sort before the
-finished release. A release is only usable when it carries both install-canopy.sh and its .sha256.
+Versions are MAJOR.MINOR.PATCH, and beta releases are MAJOR.MINOR.PATCH-beta.N, which sort before the
+finished release. Older pre-releases were called test builds (-test.N); they still parse and sort the same way. A release is only usable when it carries both install-canopy.sh and its .sha256.
 """
 import re
 from dataclasses import dataclass
 
-VERSION_RE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-test\.([0-9]+))?")
+VERSION_RE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(?:beta|test)\.([0-9]+))?")
 API = "https://api.github.com"
 INSTALLER = "install-canopy.sh"
 CHECKSUM = INSTALLER + ".sha256"
 NOTES_MAX = 4000
-FINAL = 10 ** 9          # a finished release sorts after every -test.N of the same number
+FINAL = 10 ** 9          # a finished release sorts after every -beta.N (or old -test.N) of the same number
+BETA_CHANNELS = ("beta", "test")   # "test" is what boxes saved before beta releases had that name
 
 
 class UpdateCheckError(Exception):
@@ -2951,8 +4998,8 @@ def parse_version(s):
     m = VERSION_RE.fullmatch(s) if isinstance(s, str) else None
     if not m:
         raise ValueError(f"not a Canopy version: {s!r}")
-    major, minor, patch, test = m.groups()
-    return int(major), int(minor), int(patch), int(test) if test is not None else FINAL
+    major, minor, patch, pre = m.groups()
+    return int(major), int(minor), int(patch), int(pre) if pre is not None else FINAL
 
 
 def _key(s):
@@ -2999,8 +5046,35 @@ def releases_from_api(items):
 
 
 def pick_update(releases, installed, channel):
-    ok = [r for r in releases if (channel == "test" or not r.prerelease) and is_newer(r.version, installed)]
+    ok = [r for r in releases if (channel in BETA_CHANNELS or not r.prerelease) and is_newer(r.version, installed)]
     return max(ok, key=lambda r: parse_version(r.version)) if ok else None
+
+
+def is_prerelease(version):
+    """True for a beta (or old -test) version; False for a finished release or anything unreadable."""
+    try:
+        return parse_version(version)[3] != FINAL
+    except ValueError:
+        return False
+
+
+def pick_rollback(releases, installed, channel):
+    """A box on a beta with beta releases turned off: the newest finished release, even when it's older
+    than the beta, so the admin can go back to stable. None otherwise (or when there's no finished release)."""
+    if channel in BETA_CHANNELS or not is_prerelease(installed):
+        return None
+    stable = [r for r in releases if not r.prerelease and r.version != installed]
+    return max(stable, key=lambda r: parse_version(r.version)) if stable else None
+
+
+def pick_offer(releases, installed, channel):
+    """(release, rollback) the Updates page offers: a newer release for the channel, else, on a beta with
+    beta releases off, the newest finished release as a rollback. (None, False) when there's nothing."""
+    rel = pick_update(releases, installed, channel)
+    if rel:
+        return rel, False
+    rel = pick_rollback(releases, installed, channel)
+    return (rel, True) if rel else (None, False)
 
 
 def _get_json(url, version, session, timeout):
@@ -3656,7 +5730,7 @@ ENGINE = "http://127.0.0.1:" + os.environ.get("STREAMER_API_PORT", "8701")
 UI_FILE = os.path.join(DATA, "ui.json")
 YT_COOKIES = os.path.join(DATA, "yt-cookies.txt")
 LABELS = {"spotify": "Spotify", "pandora": "Pandora", "radio": "Internet Radio", "ytmusic": "YouTube Music",
-          "local": "Local Library"}
+          "mediaserver": "Media Server", "local": "Local Library"}
 
 
 UI_LOCK = threading.RLock()
@@ -4008,7 +6082,7 @@ def csrf_token():
 
 app.jinja_env.globals["csrf_token"] = csrf_token
 app.jinja_env.globals["LABELS"] = LABELS
-app.jinja_env.globals["SRC_KEYS"] = ["spotify", "pandora", "radio", "ytmusic", "local"]
+app.jinja_env.globals["SRC_KEYS"] = ["spotify", "pandora", "radio", "ytmusic", "mediaserver", "local"]
 
 
 @app.before_request
@@ -4254,6 +6328,53 @@ def pandora_import():
     return render_template("pandora_import.html", items=r["stations"], existing=existing)
 
 
+@app.route("/accounts/mediaserver", methods=["POST"])
+@admin_required
+def mediaserver_account():
+    f = request.form
+    r = eng("mediaserver_set_account", timeout=40, type=f.get("type", "subsonic"), url=f.get("url", ""),
+            username=f.get("username", ""), password=f.get("password", ""))
+    flash_result(r, r.get("msg"))
+    if r.get("ok") and not read_config().get("mediaserver"):
+        return redirect(url_for("mediaserver_import"))  # first time: go straight to picking what to play
+    return redirect(src_url("mediaserver"))
+
+
+@app.route("/accounts/mediaserver/forget", methods=["POST"])
+@admin_required
+def mediaserver_forget():
+    flash_result(eng("mediaserver_forget"), "Media server login removed from this box")
+    return redirect(src_url("mediaserver"))
+
+
+@app.route("/accounts/mediaserver/options", methods=["POST"])
+@admin_required
+def mediaserver_options():
+    f = request.form
+    flash_result(eng("mediaserver_set_options", library=f.get("library", ""), quality=f.get("quality", "original"),
+                     report_plays=f.get("report_plays") == "on"), "Saved")
+    return redirect(src_url("mediaserver"))
+
+
+@app.route("/playlists/mediaserver-import", methods=["GET", "POST"])
+@admin_required
+def mediaserver_import():
+    if request.method == "POST":
+        added = 0
+        for item in request.form.getlist("pick"):
+            name, _, ref = item.partition("\t")
+            if eng("add_playlist", source="mediaserver", name=name, ref=ref).get("ok"):
+                added += 1
+        flash(f"Added {added} item(s)", "ok")
+        return redirect(src_url("mediaserver"))
+    r = eng("mediaserver_items", timeout=40)
+    if not r.get("ok"):
+        flash_result(r)
+        return redirect(src_url("mediaserver"))
+    existing = {p["ref"] for p in read_config().get("mediaserver", [])}
+    return render_template("mediaserver_import.html", items=r["items"], existing=existing)
+
+
 @app.route("/accounts/yt/cookies", methods=["POST"])
 @admin_required
 def yt_cookies():
@@ -4297,6 +6418,7 @@ def yt_update():
 
 # --------------------------------------------------------------------------- offline music (upload / manage)
 OFFLINE_DIR = os.environ.get("STREAMER_OFFLINE_DIR", "/srv/music/offline")
+ADS_DIR = os.environ.get("STREAMER_ADS_DIR", "/srv/music/ads")
 UPLOAD_SUBDIR = "Uploaded"                  # browser uploads live here; the installer's USB re-sync leaves it alone
 MUSIC_EXT = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav"}
 MIN_FREE_BYTES = 1 << 30                    # always keep 1 GB free on the disk
@@ -4353,17 +6475,14 @@ def mb(n):
     return f"{n / 1048576:.1f} MB" if n < 1 << 30 else f"{n / (1 << 30):.2f} GB"
 
 
-@app.route("/music/upload", methods=["POST"])
-@login_required
-def music_upload():
-    wants_json = request.headers.get("X-Requested-With") == "fetch"
-    dest_dir = os.path.join(OFFLINE_DIR, UPLOAD_SUBDIR)
+def save_uploads(dest_dir, files):
+    """Validate and save uploaded audio files into dest_dir. Returns (saved names, error texts, saved paths)."""
     saved, errors, new_paths = [], [], []
     try:
         os.makedirs(dest_dir, exist_ok=True)
     except OSError as e:
         errors.append(f"can't create upload folder: {e}")
-    for f in ([] if errors else request.files.getlist("files")):
+    for f in ([] if errors else files):
         name = clean_name(f.filename)
         ext = os.path.splitext(name or "")[1]
         if not name or ext not in MUSIC_EXT:
@@ -4399,6 +6518,14 @@ def music_upload():
             continue
         saved.append(base)
         new_paths.append(final)
+    return saved, errors, new_paths
+
+
+@app.route("/music/upload", methods=["POST"])
+@login_required
+def music_upload():
+    wants_json = request.headers.get("X-Requested-With") == "fetch"
+    saved, errors, new_paths = save_uploads(os.path.join(OFFLINE_DIR, UPLOAD_SUBDIR), request.files.getlist("files"))
     if new_paths:
         eng("local_added", paths=new_paths)
     if wants_json:
@@ -4408,6 +6535,118 @@ def music_upload():
     for e in errors:
         flash(e, "err")
     return redirect(src_url("local"))
+
+
+# --------------------------------------------------------------------------- store ads (admin)
+def ads_page_data():
+    """Ad settings and library as the engine keeps them in config.json."""
+    try:
+        with open(os.path.join(DATA, "config.json")) as f:
+            c = json.load(f)
+    except (OSError, ValueError):
+        c = {}
+    c = c if isinstance(c, dict) else {}
+    items = c.get("ads_items") if isinstance(c.get("ads_items"), dict) else {}
+
+    def num(v, d):
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else d
+    rows = []
+    for name, it in items.items():
+        if not isinstance(it, dict):
+            continue
+        lp = it.get("last_played")
+        rows.append({"name": name, "enabled": it.get("enabled") is True, "pos": num(it.get("pos"), 0),
+                     "trim_db": int(num(it.get("trim_db"), 0)), "plays": int(num(it.get("plays"), 0)),
+                     "last_played": time.strftime("%b %d, %H:%M", time.localtime(lp))
+                     if isinstance(lp, (int, float)) and not isinstance(lp, bool) else None})
+    rows.sort(key=lambda r: (r["pos"], r["name"].lower()))
+    settings = {"enabled": c.get("ads_enabled") is True,
+                "interval": int(num(c.get("ads_interval_minutes"), 15)),
+                "order": c.get("ads_order") if c.get("ads_order") in ("in_order", "shuffle") else "in_order",
+                "timing": c.get("ads_timing") if c.get("ads_timing") in ("song_end", "interval") else "song_end"}
+    return settings, rows
+
+
+@app.route("/ads")
+@admin_required
+def ads_page():
+    settings, rows = ads_page_data()
+    try:
+        free = shutil.disk_usage(ADS_DIR if os.path.isdir(ADS_DIR) else "/").free
+    except OSError:
+        free = 0
+    return render_template("ads.html", st=eng_status(), ads_settings=settings, ads=rows, free=free,
+                           exts=sorted(MUSIC_EXT))
+
+
+@app.route("/ads/upload", methods=["POST"])
+@admin_required
+def ads_upload():
+    wants_json = request.headers.get("X-Requested-With") == "fetch"
+    saved, errors, _paths = save_uploads(ADS_DIR, request.files.getlist("files"))
+    if saved:
+        eng("ads_rescan")
+    if wants_json:
+        return jsonify({"ok": not errors, "saved": saved, "errors": errors})
+    if saved:
+        flash(f"Uploaded {len(saved)} ad(s)", "ok")
+    for e in errors:
+        flash(e, "err")
+    return redirect(url_for("ads_page"))
+
+
+@app.route("/ads/delete", methods=["POST"])
+@admin_required
+def ads_delete():
+    name = request.form.get("name", "")
+    root = os.path.realpath(ADS_DIR)
+    p = os.path.realpath(os.path.join(root, name)) if name else ""
+    if not name or name != os.path.basename(name) or os.path.dirname(p) != root or not os.path.isfile(p) \
+            or os.path.splitext(p)[1].lower() not in MUSIC_EXT:
+        flash("That ad isn't in the ads folder", "err")
+        return redirect(url_for("ads_page"))
+    try:
+        os.unlink(p)
+    except OSError as e:
+        flash(f"Couldn't remove {name}: {e}", "err")
+        return redirect(url_for("ads_page"))
+    eng("ads_rescan")
+    flash(f"Removed {name}", "ok")
+    return redirect(url_for("ads_page"))
+
+
+@app.route("/ads/update", methods=["POST"])
+@admin_required
+def ads_update():
+    f = request.form
+    kw = {"name": f.get("name", "")}
+    if "enabled" in f:
+        kw["enabled"] = f["enabled"] == "1"
+    if "trim_db" in f:
+        try:
+            kw["trim_db"] = min(6, max(-6, int(f["trim_db"].strip())))
+        except ValueError:
+            flash("Volume trim must be a whole number from -6 to 6", "err")
+            return redirect(url_for("ads_page"))
+    if f.get("move") in ("up", "down"):
+        kw["move"] = f["move"]
+    flash_result(eng("ads_update", **kw))
+    return redirect(url_for("ads_page"))
+
+
+@app.route("/ads/settings", methods=["POST"])
+@admin_required
+def ads_settings():
+    f = request.form
+    try:
+        interval = min(240, max(1, int(f.get("ads_interval_minutes", "").strip())))
+    except ValueError:
+        flash("Minutes between ads must be a whole number from 1 to 240", "err")
+        return redirect(url_for("ads_page"))
+    s = {"enabled": f.get("ads_enabled") == "on", "interval_minutes": interval,
+         "order": f.get("ads_order", ""), "timing": f.get("ads_timing", "")}
+    flash_result(eng("ads_settings", settings=s), "Ad settings saved")
+    return redirect(url_for("ads_page"))
 
 
 @app.route("/music/delete", methods=["POST"])
@@ -4453,6 +6692,11 @@ def settings():
                       "cooldown_seconds"):
                 s[k] = int(f[k])
             s["cast_grace_seconds"] = min(120, max(3, int(f.get("cast_grace_seconds", 10))))
+            for k, lo, hi in (("outage_check_seconds", 2, 60), ("outage_stable_seconds", 10, 600),
+                              ("outage_fade_seconds", 1, 30), ("outage_buffer_margin", 3, 60),
+                              ("outage_fadein_seconds", 1, 30), ("outage_return_fade_seconds", 1, 30)):
+                s[k] = min(hi, max(lo, int(f[k])))
+            s["outage_enabled"] = f.get("outage_enabled") == "on"
             s["radio_art_lookup"] = f.get("radio_art_lookup") == "on"
             s["update_daily_check"] = f.get("update_daily_check") == "on"
         except (KeyError, ValueError):
@@ -4650,7 +6894,7 @@ def upd(action, *args, timeout=120):
 
 def update_channel():
     s = (eng_status() or {}).get("settings") or {}
-    return "test" if s.get("update_channel") == "test" else "stable"
+    return "beta" if s.get("update_channel") in updates.BETA_CHANNELS else "stable"
 
 
 def check_updates(force):
@@ -4661,10 +6905,11 @@ def check_updates(force):
             return _UPD["result"]
     res = {"ok": True, "installed": APP_VERSION, "available": None, "error": None, "checked": now}
     try:
-        rel = updates.pick_update(updates.fetch_releases(APP_REPO, APP_VERSION), APP_VERSION, update_channel())
+        rel, rollback = updates.pick_offer(updates.fetch_releases(APP_REPO, APP_VERSION), APP_VERSION,
+                                           update_channel())
         if rel:
             res["available"] = {"version": rel.version, "published": rel.published[:10], "notes": rel.notes,
-                                "prerelease": rel.prerelease}
+                                "prerelease": rel.prerelease, "rollback": rollback}
     except updates.UpdateCheckError:
         res.update(ok=False, error=UPDATE_NET_DOWN)
     with _UPD_LOCK:
@@ -4710,7 +6955,7 @@ def update_check():
 @admin_required
 def update_set_channel():
     body = request.get_json(force=True, silent=True) or {}
-    ch = "test" if body.get("test") is True else "stable"
+    ch = "beta" if body.get("beta") is True or body.get("test") is True else "stable"
     r = eng("save_settings", settings={"update_channel": ch})
     with _UPD_LOCK:
         _UPD.update(checked=None, result=None, until=0.0)
@@ -5150,18 +7395,20 @@ document.documentElement.style.setProperty('--on-accent',canopyOn(getComputedSty
   <symbol id="i-cast" viewBox="0 0 24 24"><path d="M5 17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-1" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 14l5 6H7z" fill="currentColor"/></symbol>
   <symbol id="i-bt" viewBox="0 0 24 24"><path d="M7 7l10 10-5 4V3l5 4L7 17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-radio" viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M7 8l9-5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="15.5" cy="14" r="2.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M6.5 12.5h3M6.5 15.5h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><rect x="3" y="13" width="18" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M7 7.5h.01M7 16.5h.01" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></symbol>
   <symbol id="i-library" viewBox="0 0 24 24"><path d="M5 4v16M9.5 4v16M14 5l4.5 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
   <symbol id="i-note" viewBox="0 0 24 24"><path d="M9 18V5l11-2v13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6" cy="18" r="3" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="17" cy="16" r="3" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
+  <symbol id="i-ads" viewBox="0 0 24 24"><path d="M3 10v4a1 1 0 0 0 1 1h3l8 4V5L7 9H4a1 1 0 0 0-1 1zM19 9a4 4 0 0 1 0 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M4 21a8 8 0 0 1 16 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
   <symbol id="i-out" viewBox="0 0 24 24"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
 </svg>
 {% if me %}
 {% set ep = request.endpoint %}
-{% set section = 'sources' if ep in ('sources','spotify_import','pandora_import','radio_test') else
+{% set section = 'ads' if ep == 'ads_page' else 'sources' if ep in ('sources','spotify_import','pandora_import','radio_test') else
                  'system' if ep in ('settings','branding','network','users_page','logs','updates_page') else
                  'dashboard' if ep == 'dashboard' else '' %}
 {% set nav = [('dashboard', '/', 'Now Playing', 'i-now'), ('sources', '/sources', 'Sources', 'i-sources')] %}
-{% if is_admin %}{% set nav = nav + [('system', '/settings', 'System', 'i-system')] %}{% endif %}
+{% if is_admin %}{% set nav = nav + [('ads', '/ads', 'Ads', 'i-ads'), ('system', '/settings', 'System', 'i-system')] %}{% endif %}
 <aside class="side">
   <a class="brand" href="/"><img src="{{ brand.logo }}" alt=""><span>{{ brand.name }}</span></a>
   {{ ui.main_nav(nav, section, 'sidebar', 'system' if update_dot) }}
@@ -5202,6 +7449,8 @@ async function cmd(action,extra={}){
   if(typeof refresh==='function'){ refresh(); [500,1500,3000,6000].forEach(t=>setTimeout(refresh,t)); }
   return j;
 }
+/* forms with data-confirm ask first; the text sits in an attribute (autoescaped), never inside inline JS */
+document.addEventListener('submit',e=>{const m=e.target&&e.target.dataset&&e.target.dataset.confirm;if(m&&!confirm(m))e.preventDefault()});
 /* hash-mode tabs switch <section class="gpanel" id="p-KEY"> panels and remember the choice in the address */
 document.querySelectorAll('.segtabs[data-mode=hash]').forEach(el=>{
   const tabs=[...el.querySelectorAll('a[data-k]')];
@@ -5260,6 +7509,8 @@ cat > /opt/streamer/templates/dashboard.html <<'STREAMER_EOF_DASHBOARD_HTML'
   <div><b id="cast-who"></b><div id="cast-what" class="small mut"></div></div>
   <button type="button" onclick="castStop(this)">Stop cast</button>
 </div>
+<div id="outage-note" class="small mut" role="status" hidden></div>
+<div id="ad-note" class="small mut" role="status" hidden></div>
 
 <section class="np" aria-label="Now playing">
   <div class="np-art">
@@ -5306,7 +7557,7 @@ cat > /opt/streamer/templates/dashboard.html <<'STREAMER_EOF_DASHBOARD_HTML'
 <script>
 let ST=null;
 const BOX={{ brand.name|tojson }};
-const ICONS={radio:'i-radio',local:'i-library',spotify:'i-note',pandora:'i-note',ytmusic:'i-note'};
+const ICONS={radio:'i-radio',local:'i-library',spotify:'i-note',pandora:'i-note',ytmusic:'i-note',mediaserver:'i-server'};
 function splitTitle(np,playlist){
   if(!np)return{title:'',artist:''};
   let s=String(np);
@@ -5314,8 +7565,8 @@ function splitTitle(np,playlist){
   const m=s.match(/^(.+?)\s+[–—-]\s+(.+)$/);
   return m?{title:m[2],artist:m[1]}:{title:s,artist:''};
 }
-let ART=null, RADIO=false;
-function leftBtn(){ if(RADIO) cmd('prev'); else if(confirm('Stop the music?')) cmd('stop'); }
+let ART=null, PREV=false;
+function leftBtn(){ if(PREV) cmd('prev'); else if(confirm('Stop the music?')) cmd('stop'); }
 function lum(r,g,b){return [r,g,b].map(v=>{v/=255;return v<=.03928?v/12.92:Math.pow((v+.055)/1.055,2.4)}).reduce((a,v,i)=>a+v*[.2126,.7152,.0722][i],0)}
 function setArt(h,name,icon){
   document.getElementById('tile-name').textContent=name;
@@ -5354,9 +7605,24 @@ function renderCast(c){
   document.getElementById('cast-who').textContent='Casting from '+(c.device||'a phone')+' over '+(c.kind==='bluetooth'?'Bluetooth':'AirPlay');
   const t=c.track&&(c.track.title||c.track.artist)?[c.track.title,c.track.artist].filter(Boolean).join(' — '):'';
   document.getElementById('cast-what').textContent=c.grace_left!=null?('Cast ended. The music comes back in '+c.grace_left+' s.'):t}
+const OUTAGE_COPY={riding:'Internet down — switching to offline music soon',fading:'Internet down — playing offline music',
+  on_local:'Internet down — playing offline music',waiting:'Internet down — waiting to resume'};
+function renderOutage(o){
+  const n=document.getElementById('outage-note');
+  let t=o?OUTAGE_COPY[o.phase]:'';
+  if(o&&o.phase==='returning')t='Internet back — returning to '+(o.returning_to||'your music')+' after this song';
+  n.textContent=t||'';n.hidden=!t}
+function renderAd(a){
+  const n=document.getElementById('ad-note');
+  let t='';
+  if(a&&a.ad)t='Ad: '+a.ad;
+  else if(a&&a.enabled&&a.enabled_count>0&&a.next_in!=null)t='Next ad in ~'+Math.max(1,Math.ceil(a.next_in/60))+' min';
+  n.textContent=t;n.hidden=!t}
 function render(st){
   ST=st;
   renderCast(st.cast);
+  renderOutage(st.outage);
+  renderAd(st.ads);
   if(st.error){document.getElementById('np-src').textContent='The playback engine isn\'t answering';document.getElementById('np-dot').className='dot bad';return}
   const live=st.cast&&st.cast.active;
   const src=st.sources.find(x=>x.key===st.current);
@@ -5375,11 +7641,12 @@ function render(st){
   document.getElementById('reason').textContent=st.current&&!live?('On '+st.current_label+' for '+fmt(st.since)+(st.last_reason?'. '+st.last_reason:'')):(live?'':st.last_reason||'');
   setArt(live?st.cast.art:st.art, live?(st.cast.device||'Phone'):((src&&src.playlist)||st.current_label||BOX), live?'i-cast':(ICONS[st.current]||'i-note'));
   const radio=st.current==='radio'&&!live;
-  RADIO=radio;
+  PREV=!!st.can_prev&&!live;                        // sources that can go back: Previous replaces Stop
   document.querySelector('.np-ctl').classList.toggle('radio',radio);
   const L=document.getElementById('ctl-left'),R=document.getElementById('ctl-right');
-  L.setAttribute('aria-label',radio?'Previous station':'Stop');L.title=radio?'Previous station':'Stop';
-  document.getElementById('ctl-left-icon').setAttribute('href',radio?'#i-prev':'#i-stop');
+  const lname=radio?'Previous station':PREV?'Previous':'Stop';
+  L.setAttribute('aria-label',lname);L.title=lname;
+  document.getElementById('ctl-left-icon').setAttribute('href',PREV?'#i-prev':'#i-stop');
   document.getElementById('ctl-left-cap').textContent=radio?'Previous station':'';
   R.setAttribute('aria-label',radio?'Next station':'Next');R.title=radio?'Next station':'Next';
   document.getElementById('ctl-right-cap').textContent=radio?'Next station':'';
@@ -5502,8 +7769,9 @@ cat > /opt/streamer/templates/sources.html <<'STREAMER_EOF_SOURCES_HTML'
   'pandora': ('Pandora station link or ID', 'https://www.pandora.com/station/play/1234567890'),
   'radio':   ('Stream URL (.mp3 / .aac / .pls / .m3u)', 'http://listen.181fm.com/181-…_128k.mp3'),
   'ytmusic': ('YouTube Music playlist URL', 'https://music.youtube.com/playlist?list=…'),
+  'mediaserver': ('', ''),
   'local':   ('Folder or .m3u path on this machine', '/srv/music/offline')} %}
-{% set listname = {'spotify':'Playlists','pandora':'Stations','radio':'Stations','ytmusic':'Playlists','local':'Folders & playlists'} %}
+{% set listname = {'spotify':'Playlists','pandora':'Stations','radio':'Stations','ytmusic':'Playlists','mediaserver':'Playlists & mixes','local':'Folders & playlists'} %}
 
 {% set ap = st.airplay if st and st.airplay else {} %}
 {% set bt = st.bluetooth if st and st.bluetooth else {} %}
@@ -5710,6 +7978,46 @@ setInterval(tickCast,1000);
   </div>
   {% endif %}
 
+  {% if key == 'mediaserver' and st and st.mediaserver %}{% set ms = st.mediaserver %}
+  <div class="card">
+    <h2>Server {{ pill(ms.configured, 'connected to ' ~ ((ms.server_name ~ ' ' ~ ms.server_version)|trim or 'server'), 'not set up') }}{% if ms.configured %} <span class="pill">{{ 'on this network' if ms.lan else 'over the internet' }}</span>{% endif %}</h2>
+    {% if is_admin %}
+    <p class="small mut">Plays music from your own music server: Navidrome, or any server with the Subsonic API (Gonic, Airsonic, Nextcloud Music, Ampache and others).
+      The login is kept only on this box, in a file only the streamer service can read. Tip: create a separate user on your server for this box, without admin rights.</p>
+    <form method="post" action="/accounts/mediaserver" class="row" style="align-items:flex-end">
+      {{ csrf() }}
+      <div style="flex:1;min-width:150px"><label for="ms-type">Server type</label><select id="ms-type" name="type">
+        {% for t, n in ms.types.items() %}<option value="{{ t }}" {{ 'selected' if ms.type == t }}>{{ n }}</option>{% endfor %}</select></div>
+      <div style="flex:3;min-width:240px"><label for="ms-url">Server address</label><input id="ms-url" type="text" name="url" required autocomplete="off" spellcheck="false"
+        value="{{ ms.url }}" placeholder="http://192.168.1.10:4533 or https://music.example.com"></div>
+      <div style="flex:2;min-width:150px"><label for="ms-user">Username</label><input id="ms-user" type="text" name="username" required autocomplete="off" spellcheck="false" value="{{ ms.username }}"></div>
+      <div style="flex:2;min-width:150px"><label for="ms-pw">Password</label><input id="ms-pw" type="password" name="password" autocomplete="new-password" {{ '' if ms.has_password else 'required' }}
+        placeholder="{{ '•••••••• saved — leave blank to keep' if ms.has_password else '' }}"></div>
+      <button class="primary" onclick="this.textContent='Testing…'">Test &amp; save</button>
+    </form>
+    {% if ms.configured %}
+    <form method="post" action="/accounts/mediaserver/options" class="row" style="align-items:flex-end;margin-top:12px">
+      {{ csrf() }}
+      <div style="flex:2;min-width:160px"><label for="ms-lib">Library</label><select id="ms-lib" name="library">
+        <option value="">All libraries</option>
+        {% for l in ms.libraries %}<option value="{{ l.id }}" {{ 'selected' if ms.library == (l.id|string) }}>{{ l.name }}</option>{% endfor %}</select></div>
+      <div style="flex:2;min-width:160px"><label for="ms-q">Stream quality</label><select id="ms-q" name="quality">
+        {% for q, n in [('original','Original (as stored)'),('320','320 kbps MP3'),('192','192 kbps MP3'),('128','128 kbps MP3')] %}<option value="{{ q }}" {{ 'selected' if ms.quality == q }}>{{ n }}</option>{% endfor %}</select></div>
+      <label class="small row" style="margin:0 0 10px;color:var(--fg)"><input type="checkbox" name="report_plays" {{ 'checked' if ms.report_plays }}> Report plays to the server</label>
+      <button>Save</button>
+    </form>
+    <p class="small mut">The library applies to random mixes and starred songs; playlists play as they are on the server. Original quality suits a server on this network; pick a lower one if the server is reached over a slow internet upload.</p>
+    <div class="row" style="margin-top:10px">
+      <form method="post" action="/accounts/mediaserver/forget" onsubmit="return confirm('Remove the media server login and its playlists from this box?')">{{ csrf() }}<button class="danger">Remove media server login</button></form>
+    </div>
+    {% if ms.password_sent and not ms.lan and ms.url.startswith('http://') %}<p class="small warn">This server doesn't accept login tokens, so the box sends the password itself. Use an https:// address for a server reached over the internet.</p>{% endif %}
+    {% endif %}
+    {% if ms.error %}<p class="small err">Last problem: {{ ms.error }}</p>{% endif %}
+    <p class="small mut">A server on this network keeps playing when the internet goes down. One reached over the internet fades to offline music like the streaming services.</p>
+    {% else %}<p class="small mut">An admin sets up the media server login.</p>{% endif %}
+  </div>
+  {% endif %}
+
   {% if key == 'ytmusic' and st %}
   <div class="card">
     <h2>Account {{ pill(st.ytmusic.cookies, 'cookies loaded', 'no cookies — public playlists only, may show ads') }}</h2>
@@ -5757,6 +8065,7 @@ setInterval(tickCast,1000);
         {% if is_admin and key == 'spotify' and st and st.spotify.paired %}<a class="btn" href="/playlists/spotify-import">Import from my Spotify…</a>{% endif %}
         {% if is_admin and key == 'pandora' and st and st.pandora.email %}<a class="btn" href="/playlists/pandora-import" onclick="this.textContent='Loading stations…'">Import my Pandora stations…</a>{% endif %}
         {% if is_admin and key == 'radio' %}<a class="btn" href="/playlists/radio-test" onclick="this.textContent='Testing every station…'">Test all stations</a>{% endif %}
+        {% if is_admin and key == 'mediaserver' and st and st.mediaserver and st.mediaserver.configured %}<a class="btn" href="/playlists/mediaserver-import" onclick="this.textContent='Loading from the server…'">Add from server…</a>{% endif %}
       </div>
     </div>
     <table style="margin-top:8px">
@@ -5769,15 +8078,15 @@ setInterval(tickCast,1000);
           <td class="td-r">
             {% if not (src and src.active == loop.index0) %}
             <form class="inline" method="post" action="/playlists/activate">{{ csrf() }}<input type="hidden" name="source" value="{{ key }}"><input type="hidden" name="index" value="{{ loop.index0 }}"><button>Use</button></form>{% endif %}
-            {% if is_admin %}<form class="inline" method="post" action="/playlists/delete" onsubmit="return confirm('Remove {{ p.name|e }}?')">{{ csrf() }}<input type="hidden" name="source" value="{{ key }}"><input type="hidden" name="index" value="{{ loop.index0 }}"><button class="danger">Remove</button></form>{% endif %}
+            {% if is_admin %}<form class="inline" method="post" action="/playlists/delete" data-confirm="Remove {{ p.name }}?">{{ csrf() }}<input type="hidden" name="source" value="{{ key }}"><input type="hidden" name="index" value="{{ loop.index0 }}"><button class="danger">Remove</button></form>{% endif %}
           </td>
         </tr>
       {% else %}
-        <tr><td colspan="3" class="mut">None yet.{% if key == 'pandora' and is_admin and not (st and st.pandora.email) %} Save the Pandora login above, then import your stations.{% endif %}{% if key == 'spotify' and is_admin and not (st and st.spotify.paired) %} Link the account above, then import playlists or paste a link below.{% endif %}</td></tr>
+        <tr><td colspan="3" class="mut">None yet.{% if key == 'pandora' and is_admin and not (st and st.pandora.email) %} Save the Pandora login above, then import your stations.{% endif %}{% if key == 'spotify' and is_admin and not (st and st.spotify.paired) %} Link the account above, then import playlists or paste a link below.{% endif %}{% if key == 'mediaserver' and is_admin %} {{ 'Use "Add from server" to pick playlists or a random mix.' if st and st.mediaserver and st.mediaserver.configured else 'Log in to the server above, then pick playlists or a random mix.' }}{% endif %}</td></tr>
       {% endfor %}
       </tbody>
     </table>
-    {% if is_admin %}<form method="post" action="/playlists/add" class="row" style="margin-top:12px;align-items:flex-end">
+    {% if is_admin and key != 'mediaserver' %}<form method="post" action="/playlists/add" class="row" style="margin-top:12px;align-items:flex-end">
       {{ csrf() }}<input type="hidden" name="source" value="{{ key }}">
       <div style="flex:1;min-width:160px"><label>Name</label><input type="text" name="name" required placeholder="Lobby – daytime"></div>
       <div style="flex:2;min-width:240px"><label>{{ hints[key][0] }}</label><input type="text" name="ref" required placeholder="{{ hints[key][1] }}"></div>
@@ -5785,6 +8094,7 @@ setInterval(tickCast,1000);
     </form>{% endif %}
     {% if key == 'ytmusic' %}<p class="small mut">Private playlists need the cookies above. Playlists are re-read every time the source starts.</p>{% endif %}
     {% if key == 'pandora' %}<p class="small mut">Pandora picks the songs, so there's no shuffle setting; <b>Skip</b> goes to the next song.</p>{% endif %}
+    {% if key == 'mediaserver' %}<p class="small mut">A <b>random mix</b> keeps drawing new songs from the server, so it doesn't repeat. Playlists and starred songs are re-read every time the source starts. On Now Playing, <b>Previous</b> goes back a song (or to the start of the song after 3 seconds) and <b>Next</b> skips.</p>{% endif %}
     {% if key == 'radio' %}<p class="small mut">Free internet radio — no account, nothing to expire. If the selected station is down, the box tries the next ones in this list. On Now Playing, <b>Skip</b> changes station.</p>{% endif %}
     {% if key == 'local' %}<p class="small mut">Normally just the library folder <code>/srv/music/offline</code>. Admins can add another folder or an .m3u file on this machine.</p>{% endif %}
   </div>
@@ -6398,9 +8708,16 @@ cat > /opt/streamer/templates/updates.html <<'STREAMER_EOF_UPDATES_HTML'
   <div id="upd-result">
   {% if r and not r.ok %}
     <div class="flash err" role="status">{{ r.error }}</div>
+  {% elif r and r.available and r.available.rollback %}
+    <h2>You're on a beta release</h2>
+    <p><b class="mono">{{ installed }}</b> is a beta, and beta releases are turned off on this box. The latest stable release is <b class="mono">{{ r.available.version }}</b>{% if r.available.published %} (published {{ r.available.published }}){% endif %}.</p>
+    <p class="small mut">Switching back installs that stable release. Settings, logins, accounts, theme and songs are kept, but features that are newer than it stop showing until you update again. Music stops for a moment while it restarts.</p>
+    {% if r.available.notes %}<details><summary class="small">What's in {{ r.available.version }}</summary><div class="upd-notes">{{ r.available.notes }}</div></details>{% endif %}
+    <div class="row" style="margin-top:12px"><button class="primary" id="upd-go" data-v="{{ r.available.version }}" data-rollback="1">Switch to stable {{ r.available.version }}</button></div>
+    <p class="small mut">Or turn <b>Include beta releases</b> back on below to stay on betas.</p>
   {% elif r and r.available %}
     <h2>{{ r.available.version }} is available</h2>
-    <p class="small mut">{% if r.available.published %}Published {{ r.available.published }}{% endif %}{% if r.available.prerelease %} · <span class="pill warn">test build</span>{% endif %}</p>
+    <p class="small mut">{% if r.available.published %}Published {{ r.available.published }}{% endif %}{% if r.available.prerelease %} · <span class="pill warn">beta</span>{% endif %}</p>
     {% if r.available.notes %}<div class="upd-notes">{{ r.available.notes }}</div>{% endif %}
     <p class="small mut">Settings, logins, accounts, theme and songs are kept. Music stops for a moment while it restarts.</p>
     <div class="row" style="margin-top:12px"><button class="primary" id="upd-go" data-v="{{ r.available.version }}">Update to {{ r.available.version }}</button></div>
@@ -6413,9 +8730,9 @@ cat > /opt/streamer/templates/updates.html <<'STREAMER_EOF_UPDATES_HTML'
 </section>
 
 <section class="sect" id="upd-chan">
-  <h2>Test builds</h2>
-  <label><input type="checkbox" id="upd-test" {{ 'checked' if channel == 'test' }}> Include test builds</label>
-  <p class="small mut">Test builds are early versions for trying out new features. Leave this off on boxes people rely on.</p>
+  <h2>Beta releases</h2>
+  <label><input type="checkbox" id="upd-beta" {{ 'checked' if channel == 'beta' }}> Include beta releases</label>
+  <p class="small mut">Beta releases are early versions for trying out new features. Leave this off on boxes people rely on.</p>
 </section>
 
 <section class="sect" id="upd-progress" hidden>
@@ -6439,16 +8756,20 @@ $('upd-check').onclick=async()=>{
   try{ await post('/system/update/check'); }catch(e){}
   location.reload();
 };
-$('upd-test').onchange=async e=>{
+$('upd-beta').onchange=async e=>{
   $('upd-msg').textContent='Saving…';
-  try{ const r=await (await post('/system/update/channel',{test:e.target.checked})).json();
-       $('upd-msg').textContent=r.ok?'Saved. Check for updates to see what’s available.':(r.error||'That didn’t work.');
-       if(!r.ok) e.target.checked=!e.target.checked;
+  try{ const r=await (await post('/system/update/channel',{beta:e.target.checked})).json();
+       if(!r.ok){ $('upd-msg').textContent=r.error||'That didn’t work.'; e.target.checked=!e.target.checked; return; }
+       $('upd-msg').textContent='Saved. Checking for updates…';
+       try{ await post('/system/update/check'); }catch(err){}
+       location.reload();
   }catch(err){ $('upd-msg').textContent='That didn’t work.'; e.target.checked=!e.target.checked; }
 };
 const go=$('upd-go');
 if(go) go.onclick=async()=>{
-  const v=go.dataset.v; go.disabled=true; $('upd-msg').textContent='Starting…';
+  const v=go.dataset.v;
+  if(go.dataset.rollback && !confirm('Switch this box back to stable '+v+'?')) return;
+  go.disabled=true; $('upd-msg').textContent='Starting…';
   let r; try{ r=await (await post('/system/update/apply',{version:v})).json(); }catch(e){ r={ok:false,error:'That didn’t work. Try again.'}; }
   if(!r.ok){ $('upd-msg').textContent=r.error||'That didn’t work.'; go.disabled=false; return; }
   watch(v);
@@ -6456,7 +8777,7 @@ if(go) go.onclick=async()=>{
 $('upd-again').onclick=()=>location.reload();
 function watch(v){
   $('upd-main').hidden=true; $('upd-chan').hidden=true; $('upd-progress').hidden=false;
-  $('upd-ptitle').textContent='Updating to '+v+'… this can take up to 30 minutes on small boxes';
+  $('upd-ptitle').textContent=(go&&go.dataset.rollback?'Switching back to ':'Updating to ')+v+'… this can take up to 30 minutes on small boxes';
   const started=Date.now(), LABEL={downloading:'Downloading…',verifying:'Checking the download…',installing:'Installing…'};
   const tick=async()=>{
     if(Date.now()-started>45*60*1000){ $('upd-pstate').textContent='Still working — check System → Logs'; return; }
@@ -6509,6 +8830,13 @@ cat > /opt/streamer/templates/settings.html <<'STREAMER_EOF_SETTINGS_HTML'
     <div><label>Retry higher-priority source every (minutes)</label><input type="number" min="1" max="1440" name="retry_minutes" value="{{ s.retry_minutes }}"></div>
     <div><label>Skip a failed source for (seconds)</label><input type="number" min="10" max="3600" name="cooldown_seconds" value="{{ s.cooldown_seconds }}"></div>
     <div><label>Resume after a cast (seconds)</label><input type="number" min="3" max="120" name="cast_grace_seconds" value="{{ s.cast_grace_seconds or 10 }}"></div>
+    <div><label><input type="checkbox" name="outage_enabled" {{ 'checked' if s.outage_enabled is not defined or s.outage_enabled }}> Fade to offline music when the internet drops</label></div>
+    <div><label>Check the internet every (seconds)</label><input type="number" min="2" max="60" name="outage_check_seconds" value="{{ s.outage_check_seconds or 5 }}"></div>
+    <div><label>Internet must be back for (seconds) before returning</label><input type="number" min="10" max="600" name="outage_stable_seconds" value="{{ s.outage_stable_seconds or 60 }}"></div>
+    <div><label>Crossfade length (seconds)</label><input type="number" min="1" max="30" name="outage_fade_seconds" value="{{ s.outage_fade_seconds or 5 }}"></div>
+    <div><label>Start the fade with this much buffered audio left (seconds)</label><input type="number" min="3" max="60" name="outage_buffer_margin" value="{{ s.outage_buffer_margin or 10 }}"></div>
+    <div><label>Fade in after silence (seconds)</label><input type="number" min="1" max="30" name="outage_fadein_seconds" value="{{ s.outage_fadein_seconds or 8 }}"></div>
+    <div><label>Fade in when returning (seconds)</label><input type="number" min="1" max="30" name="outage_return_fade_seconds" value="{{ s.outage_return_fade_seconds or 3 }}"></div>
     <div><label><input type="checkbox" name="radio_art_lookup" {{ 'checked' if s.radio_art_lookup is not defined or s.radio_art_lookup }}> Look up album art for radio songs</label>
       <div class="small mut">Sends the artist and song name to Apple's iTunes search to find the cover.</div></div>
     <div><label><input type="checkbox" name="update_daily_check" {{ 'checked' if s.update_daily_check is not defined or s.update_daily_check }}> Check for updates once a day</label>
@@ -6523,6 +8851,126 @@ cat > /opt/streamer/templates/settings.html <<'STREAMER_EOF_SETTINGS_HTML'
 </div>
 {% endblock %}
 STREAMER_EOF_SETTINGS_HTML
+
+cat > /opt/streamer/templates/ads.html <<'STREAMER_EOF_ADS_HTML'
+{% extends "base.html" %}{% block title %}Ads{% endblock %}
+{% import "_macros.html" as ui %}
+{% macro csrf() %}<input type="hidden" name="csrf" value="{{ csrf_token() }}">{% endmacro %}
+{% block body %}
+{% set a = ads_settings %}
+{% set live = st.ads if st and st.ads else none %}
+<div class="card">
+  <h2>Store ads</h2>
+  <p class="small mut">Short announcements that play between the music. The music fades down, one ad plays, and the music fades back up where it left off. Ads are never played over a cast, and never while the box is stopped or paused.</p>
+  {% if live and live.enabled and not live.enabled_count %}<div class="flash err" role="status">Ads are on, but no ads are enabled.</div>{% endif %}
+  <form method="post" action="/ads/settings">
+    {{ csrf() }}
+    <div class="grid">
+      <div><label><input type="checkbox" name="ads_enabled" {{ 'checked' if a.enabled }}> Play ads</label>
+        <div class="small mut">Off by default. Turning ads on starts the timer fresh, so no ad plays right away.</div></div>
+      <div><label for="ads_interval">Play an ad every (minutes)</label>
+        <input id="ads_interval" type="number" min="1" max="240" name="ads_interval_minutes" value="{{ a.interval }}" required></div>
+      <div><label for="ads_order">Order</label>
+        <select id="ads_order" name="ads_order">
+          <option value="in_order" {{ 'selected' if a.order == 'in_order' }}>In order</option>
+          <option value="shuffle" {{ 'selected' if a.order == 'shuffle' }}>Shuffle</option>
+        </select></div>
+      <div><label for="ads_timing">When</label>
+        <select id="ads_timing" name="ads_timing">
+          <option value="song_end" {{ 'selected' if a.timing == 'song_end' }}>At the end of a song</option>
+          <option value="interval" {{ 'selected' if a.timing == 'interval' }}>Exactly on time</option>
+        </select></div>
+    </div>
+    <div style="margin-top:16px"><button class="primary">Save ad settings</button></div>
+  </form>
+  <p class="small mut" style="margin-top:12px">The interval counts only music that is actually playing. "At the end of a song" waits for the song to finish (up to 3 minutes), so the music is never cut off mid-line.</p>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <div class="lbl">Upload ads</div>
+    <label id="drop" for="pick" class="drop">
+      <b>Drop audio files here</b> or click to choose<br>
+      <span class="small mut">{{ exts|join(', ') }}. New ads are turned on and go to the end of the order.</span>
+    </label>
+    <input id="pick" type="file" multiple accept="{{ exts|join(',') }},audio/*" style="display:none">
+    <div id="queue" class="small" style="margin-top:8px"></div>
+    <div class="small mut" style="margin-top:6px">Free disk space: <b class="gold">{{ free|mb }}</b> (uploads stop 1 GB short of full)</div>
+  </div>
+  <div class="card">
+    <div class="lbl">Loudness</div>
+    <p class="small mut">Every ad is levelled to about the same loudness as the music, whatever its mastering. If one still sounds too loud or too quiet, adjust its trim below. The uploaded file is never changed.</p>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Ads in the library</h2>
+  <table class="stack">
+    <thead><tr><th>Ad</th><th>On</th>{% if a.order == 'in_order' %}<th>Order</th>{% endif %}<th>Volume trim</th><th class="td-r">Plays</th><th>Last played</th><th></th></tr></thead>
+    <tbody>
+    {% for ad in ads %}
+      <tr>
+        <td><b>{{ ad.name }}</b></td>
+        <td data-l="On"><form class="inline" method="post" action="/ads/update">{{ csrf() }}<input type="hidden" name="name" value="{{ ad.name }}">
+          <input type="hidden" name="enabled" value="{{ '0' if ad.enabled else '1' }}">
+          <button aria-label="{{ 'Turn off ' if ad.enabled else 'Turn on ' }}{{ ad.name }}" aria-pressed="{{ 'true' if ad.enabled else 'false' }}">{{ 'On' if ad.enabled else 'Off' }}</button></form></td>
+        {% if a.order == 'in_order' %}<td data-l="Order"><form class="inline" method="post" action="/ads/update">{{ csrf() }}<input type="hidden" name="name" value="{{ ad.name }}">
+          <button name="move" value="up" aria-label="Move {{ ad.name }} up" title="Move up" {{ 'disabled' if loop.first }}>Up</button>
+          <button name="move" value="down" aria-label="Move {{ ad.name }} down" title="Move down" {{ 'disabled' if loop.last }}>Down</button></form></td>{% endif %}
+        <td data-l="Trim"><form class="inline" method="post" action="/ads/update">{{ csrf() }}<input type="hidden" name="name" value="{{ ad.name }}">
+          <select name="trim_db" aria-label="Volume trim for {{ ad.name }}" onchange="this.form.submit()">
+            {% for v in range(-6, 7) %}<option value="{{ v }}" {{ 'selected' if v == ad.trim_db }}>{{ '%+d dB'|format(v) if v else '0 dB' }}</option>{% endfor %}
+          </select><noscript><button>Set</button></noscript></form></td>
+        <td class="td-r" data-l="Plays">{{ ad.plays }}</td>
+        <td class="small mut" data-l="Last">{{ ad.last_played or 'never' }}</td>
+        <td class="td-r"><form class="inline" method="post" action="/ads/delete" data-confirm="Delete {{ ad.name }} from the box?">{{ csrf() }}<input type="hidden" name="name" value="{{ ad.name }}"><button class="danger" aria-label="Delete {{ ad.name }}">Delete</button></form></td>
+      </tr>
+    {% else %}<tr><td colspan="7" class="mut">No ads yet. Upload some above.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</div>
+<style>
+.drop{display:block;margin:10px 0 0;padding:26px 14px;text-align:center;border:2px dashed var(--line);border-radius:12px;cursor:pointer;color:var(--fg);background:color-mix(in srgb,var(--a) 5%,transparent)}
+.drop.over{border-color:var(--accent);background:color-mix(in srgb,var(--a) 15%,transparent)}
+.qrow{display:flex;justify-content:space-between;gap:8px;padding:3px 0;border-bottom:1px solid var(--line)}
+</style>
+{% endblock %}
+{% block script %}
+<script>
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const drop=document.getElementById('drop'), pick=document.getElementById('pick'), q=document.getElementById('queue');
+['dragenter','dragover'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.add('over')}));
+['dragleave','drop'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.remove('over')}));
+drop.addEventListener('drop',ev=>send([...ev.dataTransfer.files]));
+pick.addEventListener('change',()=>send([...pick.files]));
+let busy=false;
+async function send(files){
+  if(busy||!files.length)return; busy=true; let ok=0;
+  q.innerHTML=files.map((f,i)=>`<div class="qrow"><span>${esc(f.name)}</span><span id="q${i}" class="mut">waiting</span></div>`).join('');
+  for(let i=0;i<files.length;i++){
+    const st=document.getElementById('q'+i);
+    try{
+      const r=await up(files[i],p=>st.textContent=p+'%');
+      if(r.ok){st.textContent='Added';st.className='ok';ok++}
+      else{st.textContent='Not added: '+(r.errors||[r.error]).join('; ');st.className='err'}
+    }catch(e){st.textContent='Not added: '+e;st.className='err'}
+  }
+  busy=false; pick.value='';
+  if(ok) q.insertAdjacentHTML('beforeend',`<div style="margin-top:8px">${ok} ad(s) added. <a href="/ads">Refresh the list</a></div>`);
+}
+function up(file,prog){return new Promise((res,rej)=>{
+  const fd=new FormData(); fd.append('files',file);
+  const x=new XMLHttpRequest(); x.open('POST','/ads/upload');
+  x.setRequestHeader('X-CSRF',CSRF); x.setRequestHeader('X-Requested-With','fetch');
+  x.upload.onprogress=e=>{if(e.lengthComputable)prog(Math.round(e.loaded*100/e.total))};
+  x.onload=()=>{if(x.status===401){location='/login';return}
+    if(x.status===413){res({ok:false,errors:['file too large (max 500 MB)']});return}
+    try{res(JSON.parse(x.responseText))}catch(e){rej('HTTP '+x.status)}};
+  x.onerror=()=>rej('network error'); x.send(fd);
+})}
+</script>
+{% endblock %}
+STREAMER_EOF_ADS_HTML
 
 cat > /opt/streamer/templates/spotify_import.html <<'STREAMER_EOF_SPOTIFY_IMPORT_HTML'
 {% extends "base.html" %}{% block title %}Import Spotify playlists{% endblock %}
@@ -6568,6 +9016,30 @@ cat > /opt/streamer/templates/pandora_import.html <<'STREAMER_EOF_PANDORA_IMPORT
 </form>
 {% endblock %}
 STREAMER_EOF_PANDORA_IMPORT_HTML
+
+cat > /opt/streamer/templates/mediaserver_import.html <<'STREAMER_EOF_MEDIASERVER_IMPORT_HTML'
+{% extends "base.html" %}{% block title %}Add from your media server{% endblock %}
+{% block body %}
+<h1>Add from your media server</h1>
+<form method="post" class="card">
+  <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+  <div class="row" style="justify-content:space-between"><span class="small mut">Tick what you want to be able to play on the box. The first one you add becomes the selected one.</span>
+    <label class="small"><input type="checkbox" onchange="document.querySelectorAll('input[name=pick]').forEach(c=>c.checked=this.checked)"> select all</label></div>
+  <table style="margin-top:8px">
+    <thead><tr><th></th><th>Name</th><th>Kind</th><th class="td-r">Songs</th></tr></thead>
+    <tbody>
+    {% for p in items %}
+      <tr><td>{% if p.ref in existing %}<span class="pill">added</span>{% else %}<input type="checkbox" name="pick" value="{{ p.name }}&#9;{{ p.ref }}" aria-label="Add {{ p.name }}">{% endif %}</td>
+          <td>{{ p.name }}</td>
+          <td class="mut small">{{ {'random':'Random songs from the whole library, never repeating','starred':'Songs you starred on the server','genre':'Random songs from one genre','playlist':'Playlist'}[p.kind] }}</td>
+          <td class="td-r small mut">{{ p.count if p.count is not none }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <div class="row" style="margin-top:12px"><button class="primary">Add selected</button><a class="btn" href="/sources#mediaserver">Cancel</a></div>
+</form>
+{% endblock %}
+STREAMER_EOF_MEDIASERVER_IMPORT_HTML
 
 cat > /opt/streamer/templates/password.html <<'STREAMER_EOF_PASSWORD_HTML'
 {% extends "base.html" %}{% block title %}My password{% endblock %}
@@ -6615,7 +9087,7 @@ cat > /opt/streamer/templates/users.html <<'STREAMER_EOF_USERS_HTML'
         </td>
         <td class="td-r">
           {% if u.name != me and not (u.admin and admins <= 1) %}
-          <form class="inline" method="post" action="/users/delete" onsubmit="return confirm('Delete {{ u.name|e }}? They lose access right away.')">
+          <form class="inline" method="post" action="/users/delete" data-confirm="Delete {{ u.name }}? They lose access right away.">
             <input type="hidden" name="csrf" value="{{ csrf_token() }}"><input type="hidden" name="username" value="{{ u.name }}">
             <button class="danger">Delete</button></form>
           {% endif %}
@@ -10803,7 +13275,8 @@ fi
 
 MUSIC_SRC="${MUSIC_SRC:-$SRC_DIR/Music Offline}"
 OFFLINE_DIR="$MUSIC_DIR/offline"
-mkdir -p "$OFFLINE_DIR"
+ADS_DIR="$MUSIC_DIR/ads"                  # store ads (web UI uploads); same owner/mode as offline/ via the chown below
+mkdir -p "$OFFLINE_DIR" "$ADS_DIR"
 if [ -d "$MUSIC_SRC" ]; then
     NEED_KB=$(du -sk "$MUSIC_SRC" | cut -f1)
     FREE_KB=$(df -Pk "$MUSIC_DIR" | awk 'NR==2{print $4}')
@@ -11557,7 +14030,8 @@ FILE_VERSION = re.compile(rb'^CANOPY_VERSION="([^"\n]*)"$', re.M)
 
 E_VERSION = "that isn't a valid version"
 E_RUNNING = "an update is already running"
-E_TESTS_OFF = "test builds are off on this box"
+E_TESTS_OFF = "beta releases are off on this box"
+E_ROLLBACK = "a beta can only go back to the newest stable release"
 E_MISSING = "this release is missing its installer"
 E_CHECKSUM = "download didn't match its checksum"
 E_DISK = "not enough disk space for the update"
@@ -11644,7 +14118,7 @@ def channel(env):
         c = json.loads(Path(env.config_file).read_text()).get("update_channel")
     except (OSError, ValueError, AttributeError):
         c = None
-    return "test" if c == "test" else "stable"
+    return "beta" if c in updates.BETA_CHANNELS else "stable"
 
 
 def read_status(env):
@@ -11735,7 +14209,9 @@ def apply(version, env):
     retry = (version == installed and last.get("version") == version and
              (last.get("state") == "failed" or
               (last.get("state") == "installing" and not env.unit_active("canopy-update-"))))
-    if not (updates.is_newer(version, installed) or retry):
+    rollback = (not updates.is_newer(version, installed) and not retry and updates.is_prerelease(installed)
+                and channel(env) == "stable" and not updates.is_prerelease(version))
+    if not (updates.is_newer(version, installed) or retry or rollback):
         raise Fail(f"already on {installed} — nothing newer to install")
     lockf = open(env.lock, "a")
     try:
@@ -11745,13 +14221,20 @@ def apply(version, env):
             raise Fail(E_RUNNING)
         if read_status(env).get("state") == "installing" and env.unit_active("canopy-update-"):
             raise Fail(E_RUNNING)
-        return _apply_locked(version, installed, env)
+        return _apply_locked(version, installed, env, rollback=rollback)
     finally:
         lockf.close()
 
 
-def _apply_locked(version, installed, env):
+def _apply_locked(version, installed, env, rollback=False):
     rp = repo(env)
+    if rollback:                     # going back from a beta: only ever to the newest finished release
+        try:
+            rb = updates.pick_rollback(updates.fetch_releases(rp, installed, env.session), installed, "stable")
+        except updates.UpdateCheckError as e:
+            raise Fail(E_NET) from e
+        if rb is None or rb.version != version:
+            raise Fail(E_ROLLBACK)
     try:
         rel = updates.find_release(rp, installed, version, env.session)
     except updates.UpdateCheckError as e:
@@ -11760,14 +14243,14 @@ def _apply_locked(version, installed, env):
     prefix = f"https://github.com/{rp}/releases/download/{rel.tag}/"
     if not (rel.installer_url.startswith(prefix) and rel.sha_url.startswith(prefix)):
         raise Fail(E_MISSING)
-    if rel.prerelease and channel(env) != "test":
+    if rel.prerelease and channel(env) != "beta":
         raise Fail(E_TESTS_OFF)
     work = Path(env.work)
     work.mkdir(parents=True, exist_ok=True)
     if env.free_bytes(str(work)) < MIN_FREE:
         raise Fail(E_DISK)
 
-    log_line(env, f"== update {installed} -> {version} ({rp})")
+    log_line(env, f"== {'back to stable' if rollback else 'update'} {installed} -> {version} ({rp})")
     write_status(env, "downloading", version=version)
     try:
         for p in work.iterdir():

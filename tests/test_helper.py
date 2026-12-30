@@ -87,13 +87,24 @@ def test_rejects_downgrade_and_same(H, tmp_path, capsys, v):
 
 def test_rejects_prerelease_on_stable(H, tmp_path, capsys):
     env = make_env(H, tmp_path, release=("3.4.1-test.1", True))
-    assert call(H, ["apply", "3.4.1-test.1"], env, capsys)[1]["error"] == "test builds are off on this box"
+    assert call(H, ["apply", "3.4.1-test.1"], env, capsys)[1]["error"] == "beta releases are off on this box"
     assert not env.run.calls
 
 
 def test_prerelease_allowed_on_test_channel(H, tmp_path, capsys):
     env = make_env(H, tmp_path, channel="test", release=("3.4.1-test.1", True))
     assert call(H, ["apply", "3.4.1-test.1"], env, capsys)[1]["ok"] is True
+
+
+@pytest.mark.parametrize("ch", ["beta", "test"])        # "test" = saved by boxes before beta releases
+def test_beta_allowed_on_beta_channel(H, tmp_path, capsys, ch):
+    env = make_env(H, tmp_path, channel=ch, release=("3.4.1-beta.1", True))
+    assert call(H, ["apply", "3.4.1-beta.1"], env, capsys)[1]["ok"] is True
+
+
+def test_beta_rejected_on_stable(H, tmp_path, capsys):
+    env = make_env(H, tmp_path, release=("3.4.1-beta.1", True))
+    assert call(H, ["apply", "3.4.1-beta.1"], env, capsys)[1]["error"] == "beta releases are off on this box"
 
 
 def test_checksum_mismatch_installs_nothing(H, tmp_path, capsys):
@@ -303,3 +314,42 @@ def test_update_keeps_custom_repo(H, tmp_path, capsys):            # Important 3
                                dl + "install-canopy.sh.sha256": FakeResponse(200, content=(hashlib.sha256(data).hexdigest() + "  x\n").encode())})
     assert call(H, ["apply", "3.4.1"], env, capsys)[1]["ok"] is True
     assert "--setenv=CANOPY_REPO=someone/fork" in env.run.calls[-1]
+
+
+# --------------------------------------------------------------------------- back to stable from a beta
+LIST = "https://api.github.com/repos/dijon-tech/canopyaudio/releases?per_page=20"
+
+
+def rollback_env(H, tmp_path, channel="stable", listed=(("3.4.1", False), ("3.4.0", False), ("26.12.1301-beta.1", True)),
+                 target=("3.4.1", False)):
+    return make_env(H, tmp_path, installed="26.12.1301-beta.1", channel=channel, release=target,
+                    routes={LIST: FakeResponse(200, [api_release(v, prerelease=p) for v, p in listed])})
+
+
+def test_beta_box_can_go_back_to_newest_stable(H, tmp_path, capsys):
+    env = rollback_env(H, tmp_path)
+    rc, j = call(H, ["apply", "3.4.1"], env, capsys)
+    assert rc == 0 and j["ok"] is True and status(env)["state"] == "installing"
+    assert "== back to stable 26.12.1301-beta.1 -> 3.4.1" in env.log.read_text()
+
+
+def test_rollback_only_to_the_newest_stable(H, tmp_path, capsys):
+    env = rollback_env(H, tmp_path, target=("3.4.0", False))
+    assert call(H, ["apply", "3.4.0"], env, capsys)[1]["error"] == "a beta can only go back to the newest stable release"
+    assert not env.run.calls
+
+
+def test_no_rollback_while_betas_are_on(H, tmp_path, capsys):
+    env = rollback_env(H, tmp_path, channel="beta")
+    assert "nothing newer" in call(H, ["apply", "3.4.1"], env, capsys)[1]["error"]
+
+
+def test_no_rollback_to_an_older_beta(H, tmp_path, capsys):
+    env = rollback_env(H, tmp_path, target=("26.12.1001-test.1", True))
+    assert "nothing newer" in call(H, ["apply", "26.12.1001-test.1"], env, capsys)[1]["error"]
+
+
+def test_stable_box_still_cannot_downgrade(H, tmp_path, capsys):
+    env = make_env(H, tmp_path, installed="3.4.1", release=("3.4.0", False),
+                   routes={LIST: FakeResponse(200, [api_release("3.4.0")])})
+    assert "nothing newer" in call(H, ["apply", "3.4.0"], env, capsys)[1]["error"]

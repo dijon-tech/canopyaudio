@@ -2,7 +2,7 @@ import re
 from pathlib import Path
 
 INST = Path(__file__).resolve().parent.parent / "install-canopy.sh"
-VER = re.compile(r'^CANOPY_VERSION="([0-9]+\.[0-9]+\.[0-9]+(-test\.[0-9]+)?)"$', re.M)
+VER = re.compile(r'^CANOPY_VERSION="([0-9]+\.[0-9]+\.[0-9]+(-(?:beta|test)\.[0-9]+)?)"$', re.M)
 
 
 def test_installer_has_one_version_line():
