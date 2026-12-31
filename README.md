@@ -1,4 +1,4 @@
-# Canopy Audio stats — 2026-12-30
+# Canopy Audio stats — 2026-12-31
 
 Updated daily by `.github/workflows/stats.yml`. Raw history is in the CSV files on this branch.
 
@@ -8,9 +8,9 @@ Updated daily by `.github/workflows/stats.yml`. Raw history is in the CSV files 
 
 | | All time | Last day | Last 7 days |
 |---|---|---|---|
-| USB zips (≈ new installs) | 18 | — | — |
-| install-canopy.sh (one-line installs + box updates) | 37 | — | — |
-| install-canopy.sh.sha256 (≈ update-button runs) | 37 | — | — |
+| USB zips (≈ new installs) | 18 | 0 | — |
+| install-canopy.sh (one-line installs + box updates) | 37 | 0 | — |
+| install-canopy.sh.sha256 (≈ update-button runs) | 37 | 0 | — |
 
 ## By release (stable releases)
 
