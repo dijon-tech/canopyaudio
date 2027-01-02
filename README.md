@@ -1,4 +1,4 @@
-# Canopy Audio stats — 2027-01-01
+# Canopy Audio stats — 2027-01-02
 
 Updated daily by `.github/workflows/stats.yml`. Raw history is in the CSV files on this branch.
 
